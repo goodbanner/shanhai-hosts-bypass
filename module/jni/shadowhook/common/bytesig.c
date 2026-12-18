@@ -1,4 +1,4 @@
-// Copyright (c) 2021-2024 ByteDance Inc.
+// Copyright (c) 2021-2025 ByteDance Inc.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -253,9 +253,10 @@ void bytesig_protect(pid_t tid, sigjmp_buf *jbuf, const int signums[], size_t si
     size_t j = 0;
     while (1) {
       pid_t expected = 0;
-      if (__atomic_compare_exchange_n(&sig->tids[j], &expected, tid, false, __ATOMIC_RELEASE,
+      if (__atomic_compare_exchange_n(&sig->tids[j], &expected, -1, false, __ATOMIC_ACQUIRE,
                                       __ATOMIC_RELAXED)) {
         __atomic_store_n(&sig->jbufs[j], jbuf, __ATOMIC_RELAXED);
+        __atomic_store_n(&sig->tids[j], tid, __ATOMIC_RELEASE);
         BYTESIG_LOG("protect_start signal %d at %zu", signum, j);
         break;  // finished
       }

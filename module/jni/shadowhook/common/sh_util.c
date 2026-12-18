@@ -1,4 +1,4 @@
-// Copyright (c) 2021-2024 ByteDance Inc.
+// Copyright (c) 2021-2025 ByteDance Inc.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -23,24 +23,173 @@
 
 #include "sh_util.h"
 
+#include <ctype.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "linux_syscall_support_android_ext.h"
 #include "sh_log.h"
 #include "sh_sig.h"
 #include "shadowhook.h"
-#include "xdl.h"
 
-static size_t sh_util_page_size = 0;
+extern __attribute((weak)) unsigned long int getauxval(unsigned long int);
 
-__attribute__((constructor)) static void sh_util_ctor(void) {
+static time_t sh_util_system_uptime;
+static size_t sh_util_page_size;
+
+#if defined(__arm__) && __ANDROID_API__ < __ANDROID_API_K__
+static int sh_util_trim_cmp(char *haystack, char *needle) {
+  char *start = haystack;
+  char *end = start + strlen(start);
+  if (__predict_false(start == end)) return -1;
+
+  while (start < end && isspace((int)(*start)))
+    start++;
+  if (__predict_false(start == end)) return -1;
+
+  while (start < end && isspace((int)(*(end - 1))))
+    end--;
+  if (__predict_false(start == end)) return -1;
+
+  size_t len = (size_t)(end - start);
+  if (len != strlen(needle)) return -1;
+
+  return 0 == memcmp(start, needle, len) ? 0 : -1;
+}
+#endif
+
+bool sh_util_starts_with(const char *str, const char *start) {
+  while (*str && *str == *start) {
+    str++;
+    start++;
+  }
+
+  return '\0' == *start;
+}
+
+bool sh_util_ends_with(const char *str, const char *ending) {
+  size_t str_len = strlen(str);
+  size_t ending_len = strlen(ending);
+
+  if (ending_len > str_len) return false;
+
+  return 0 == strcmp(str + (str_len - ending_len), ending);
+}
+
+static int sh_util_get_api_level_from_build_prop(void) {
+  char buf[128];
+  int api_level = -1;
+
+  FILE *fp = fopen("/system/build.prop", "r");
+  if (__predict_false(NULL == fp)) goto end;
+
+  while (fgets(buf, sizeof(buf), fp)) {
+    if (__predict_false(sh_util_starts_with(buf, "ro.build.version.sdk="))) {
+      api_level = atoi(buf + 21);
+      break;
+    }
+  }
+  fclose(fp);
+
+end:
+  return (api_level > 0) ? api_level : -1;
+}
+
+int sh_util_get_api_level(void) {
+  static int api_level = -1;
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+  int val = __atomic_load_n(&api_level, __ATOMIC_ACQUIRE);
+  if (val < 0) {
+    pthread_mutex_lock(&lock);
+    val = __atomic_load_n(&api_level, __ATOMIC_RELAXED);
+    if (val < 0) {
+      val = android_get_device_api_level();
+      if (val < 0) val = sh_util_get_api_level_from_build_prop();
+      if (val < __ANDROID_API_J__) val = __ANDROID_API_J__;
+      __atomic_store_n(&api_level, val, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lock);
+  }
+  return val;
+}
+
+#if defined(__arm__)
+static size_t sh_util_cpu_features;
+
+static void sh_util_init_arm_cpu_features(void) {
+  sh_util_cpu_features = 0;
+
+  // armeabi-v7a supports at least VFPv3, so the VFP features of lower versions
+  // do not need to be detected.
+  if (NULL != getauxval) {
+    size_t hwcap = (size_t)getauxval(AT_HWCAP);
+    if ((hwcap & HWCAP_VFPD32) || (hwcap & HWCAP_VFPv4) || (hwcap & HWCAP_NEON))
+      sh_util_cpu_features = SH_UTIL_ARM_CPU_FEATURE_VFPV3D32;
+    else if (hwcap & HWCAP_VFPv3D16)
+      sh_util_cpu_features = SH_UTIL_ARM_CPU_FEATURE_VFPV3D16;
+    else if (hwcap & HWCAP_VFPv3)
+      sh_util_cpu_features = SH_UTIL_ARM_CPU_FEATURE_VFPV3D32;
+  }
+#if __ANDROID_API__ < __ANDROID_API_K__
+  else {
+    FILE *fp = fopen("/proc/cpuinfo", "r");
+    if (NULL == fp) return;
+    char line[1024];
+    while (fgets(line, sizeof(line), fp)) {
+      char *tmp;
+      char *str = strtok_r(line, ": ", &tmp);
+      if (NULL != str && 0 == sh_util_trim_cmp(str, "Features")) {
+        while (NULL != (str = strtok_r(NULL, " ", &tmp))) {
+          if (0 == sh_util_trim_cmp(str, "vfpd32") || 0 == sh_util_trim_cmp(str, "vfpv4") ||
+              0 == sh_util_trim_cmp(str, "neon")) {
+            sh_util_cpu_features = SH_UTIL_ARM_CPU_FEATURE_VFPV3D32;
+            break;
+          }
+          if (0 == sh_util_trim_cmp(str, "vfpv3d16")) {
+            sh_util_cpu_features = SH_UTIL_ARM_CPU_FEATURE_VFPV3D16;
+            break;
+          } else if (0 == sh_util_trim_cmp(str, "vfpv3")) {
+            sh_util_cpu_features = SH_UTIL_ARM_CPU_FEATURE_VFPV3D32;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    fclose(fp);
+  }
+#endif
+}
+
+size_t sh_util_get_arm_cpu_features(void) {
+  return sh_util_cpu_features;
+}
+#endif
+
+void sh_util_init(void) {
+  // init system uptime
+  struct sysinfo info;
+  sys_sysinfo(&info);
+  sh_util_system_uptime = info.uptime;
+
+  // init pagesize
   sh_util_page_size = (size_t)getpagesize();
+
+  // init CPU feature
+#if defined(__arm__)
+  sh_util_init_arm_cpu_features();
+#endif
 }
 
 size_t sh_util_get_page_size(void) {
@@ -89,16 +238,37 @@ int sh_util_write_inst(uintptr_t target_addr, void *inst, size_t inst_len) {
     return SHADOWHOOK_ERRNO_MPROT;
 
   SH_SIG_TRY(SIGSEGV, SIGBUS) {
-    if ((4 == inst_len) && (0 == target_addr % 4))
-      __atomic_store_n((uint32_t *)target_addr, *((uint32_t *)inst), __ATOMIC_SEQ_CST);
-    else if ((8 == inst_len) && (0 == target_addr % 8))
-      __atomic_store_n((uint64_t *)target_addr, *((uint64_t *)inst), __ATOMIC_SEQ_CST);
+    if ((4 == inst_len) && (0 == target_addr % 4)) {
+      uint32_t val32;
+      memcpy(&val32, inst, sizeof(val32));
+      __atomic_store_n((uint32_t *)target_addr, val32, __ATOMIC_SEQ_CST);
+    } else if ((4 == inst_len) && (0 == target_addr % 2)) {
+      // better than memcpy
+      uint16_t *dst = (uint16_t *)target_addr;
+      uint16_t *src = (uint16_t *)inst;
+      __atomic_store_n(&dst[0], src[0], __ATOMIC_RELAXED);
+      __atomic_store_n(&dst[1], src[1], __ATOMIC_SEQ_CST);
+    } else if ((8 == inst_len) && (0 == target_addr % 8)) {
+      uint64_t val64;
+      memcpy(&val64, inst, sizeof(val64));
+      __atomic_store_n((uint64_t *)target_addr, val64, __ATOMIC_SEQ_CST);
+    } else if ((8 == inst_len) && (0 == target_addr % 4)) {
+      // better than memcpy
+      uint32_t *dst = (uint32_t *)target_addr;
+      uint32_t *src = (uint32_t *)inst;
+      __atomic_store_n(&dst[0], src[0], __ATOMIC_RELAXED);
+      __atomic_store_n(&dst[1], src[1], __ATOMIC_SEQ_CST);
+    }
 #ifdef __LP64__
-    else if ((16 == inst_len) && (0 == target_addr % 16))
-      __atomic_store_n((__int128 *)target_addr, *((__int128 *)inst), __ATOMIC_SEQ_CST);
+    else if ((16 == inst_len) && (0 == target_addr % 16)) {
+      __int128 val128;
+      memcpy(&val128, inst, sizeof(val128));
+      __atomic_store_n((__int128 *)target_addr, val128, __ATOMIC_SEQ_CST);
+    }
 #endif
-    else
+    else {
       memcpy((void *)target_addr, inst, inst_len);
+    }
 
     sh_util_clear_cache(target_addr, inst_len);
   }
@@ -108,58 +278,6 @@ int sh_util_write_inst(uintptr_t target_addr, void *inst, size_t inst_len) {
   SH_SIG_EXIT
 
   return 0;  // OK
-}
-
-bool sh_util_starts_with(const char *str, const char *start) {
-  while (*str && *str == *start) {
-    str++;
-    start++;
-  }
-
-  return '\0' == *start;
-}
-
-bool sh_util_ends_with(const char *str, const char *ending) {
-  size_t str_len = strlen(str);
-  size_t ending_len = strlen(ending);
-
-  if (ending_len > str_len) return false;
-
-  return 0 == strcmp(str + (str_len - ending_len), ending);
-}
-
-static int sh_util_get_api_level_from_build_prop(void) {
-  char buf[128];
-  int api_level = -1;
-
-  FILE *fp = fopen("/system/build.prop", "r");
-  if (__predict_false(NULL == fp)) goto end;
-
-  while (fgets(buf, sizeof(buf), fp)) {
-    if (__predict_false(sh_util_starts_with(buf, "ro.build.version.sdk="))) {
-      api_level = atoi(buf + 21);
-      break;
-    }
-  }
-  fclose(fp);
-
-end:
-  return (api_level > 0) ? api_level : -1;
-}
-
-int sh_util_get_api_level(void) {
-  static int xdl_util_api_level = -1;
-
-  if (__predict_false(xdl_util_api_level < 0)) {
-    int api_level = android_get_device_api_level();
-    if (__predict_false(api_level < 0))
-      api_level = sh_util_get_api_level_from_build_prop();  // compatible with unusual models
-    if (__predict_false(api_level < __ANDROID_API_J__)) api_level = __ANDROID_API_J__;
-
-    __atomic_store_n(&xdl_util_api_level, api_level, __ATOMIC_SEQ_CST);
-  }
-
-  return xdl_util_api_level;
 }
 
 int sh_util_write(int fd, const char *buf, size_t buf_len) {
@@ -248,7 +366,8 @@ struct tm *sh_util_localtime_r(const time_t *timep, long gmtoff, struct tm *resu
   }
   result->tm_yday = (int)days;
   ip = sh_util_mon_yday[SH_UTIL_ISLEAP(y)];
-  for (y = 11; days < (long int)ip[y]; --y) continue;
+  for (y = 11; days < (long int)ip[y]; --y)
+    continue;
   days -= ip[y];
   result->tm_mon = (int)y;
   result->tm_mday = (int)(days + 1);
@@ -565,16 +684,38 @@ size_t sh_util_snprintf(char *buffer, size_t buffer_size, const char *format, ..
   return buffer_len;
 }
 
-bool sh_util_is_in_elf_pt_load(xdl_info_t *dlinfo, uintptr_t addr) {
-  if (addr < (uintptr_t)dlinfo->dli_fbase) return false;
+time_t sh_util_get_process_uptime(void) {
+  struct sysinfo info;
+  sys_sysinfo(&info);
+  if (__predict_false(info.uptime < sh_util_system_uptime)) return 0;
+  return info.uptime - sh_util_system_uptime;
+}
 
-  uintptr_t vaddr = addr - (uintptr_t)dlinfo->dli_fbase;
-  for (size_t i = 0; i < dlinfo->dlpi_phnum; i++) {
-    const ElfW(Phdr) *phdr = &(dlinfo->dlpi_phdr[i]);
-    if (PT_LOAD != phdr->p_type) continue;
+time_t sh_util_get_stable_timestamp(void) {
+  // The timestamp returned here is used to "control the delayed release of memory".
+  //
+  // First, the system time returned by gettimeofday() should not be used, because the system time can be
+  // modified at any time.
+  // Then, the system uptime or process uptime should not be used directly, but a constant time offset value
+  // should always be added, because uptime may be a very small value, which may be smaller than the "delay",
+  // and the initial value of the timestamp is generally zero, which will cause bugs.
+  //
+  // Another benefit of using the system uptime or process uptime is that we can be sure that uint32_t is
+  // large enough to hold this value. The system time usually needs to use uint64_t type. This can save memory
+  // in scenarios where many timestamps need to be stored.
+  //
+  // Currently we use the process uptime plus a constant offset.
+  return sh_util_get_process_uptime() + 24 * 60 * 60;
+}
 
-    if (phdr->p_vaddr <= vaddr && vaddr < phdr->p_vaddr + phdr->p_memsz) return true;
+bool sh_util_match_pathname(const char *a, const char *b) {
+  if ('/' == a[0] && '/' != b[0]) {
+    if (!sh_util_ends_with(a, b)) return false;
+  } else if ('/' != a[0] && '/' == b[0]) {
+    if (!sh_util_ends_with(b, a)) return false;
+  } else {
+    if (0 != strcmp(a, b)) return false;
   }
 
-  return false;
+  return true;
 }

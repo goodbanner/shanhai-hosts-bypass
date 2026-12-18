@@ -1,4 +1,4 @@
-// Copyright (c) 2021-2024 ByteDance Inc.
+// Copyright (c) 2021-2025 ByteDance Inc.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -29,6 +29,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/system_properties.h>
 
 #include "queue.h"
 #include "sh_log.h"
@@ -36,21 +37,26 @@
 #include "sh_sig.h"
 #include "sh_switch.h"
 #include "sh_util.h"
+#include "sh_xdl.h"
 #include "shadowhook.h"
 #include "xdl.h"
 
 #ifndef __LP64__
 #define SH_LINKER_BASENAME           "linker"
-#define SH_LINKER_SIZEOF_DLINFO      32
+#define SH_LINKER_ABI_STR            "armeabi-v7a"
+#define SH_LINKER_SIZEOF_DLINFO      16
 #define SH_LINKER_HOOK_WITH_DL_MUTEX 1
 #else
 #define SH_LINKER_BASENAME           "linker64"
-#define SH_LINKER_SIZEOF_DLINFO      16
+#define SH_LINKER_ABI_STR            "arm64-v8a"
+#define SH_LINKER_SIZEOF_DLINFO      32
 #define SH_LINKER_HOOK_WITH_DL_MUTEX 0
 #endif
 
+#define SH_LINKER_SHADOWHOOK_BASE_NAME         "libshadowhook.so"
+#define SH_LINKER_SHADOWHOOK_NOTHING_BASE_NAME "libshadowhook_nothing.so"
+
 // for struct soinfo's memory scan
-#define SH_LINKER_NOTHING_SO_NAME "libshadowhook_nothing.so"
 static size_t sh_linker_soinfo_offset_load_bias = SIZE_MAX;
 static size_t sh_linker_soinfo_offset_name = SIZE_MAX;
 static size_t sh_linker_soinfo_offset_phdr = SIZE_MAX;
@@ -82,7 +88,7 @@ static pthread_rwlock_t sh_linker_dl_init_cbs_lock = PTHREAD_RWLOCK_INITIALIZER;
 static sh_linker_dl_info_cb_queue_t sh_linker_dl_fini_cbs = TAILQ_HEAD_INITIALIZER(sh_linker_dl_fini_cbs);
 static pthread_rwlock_t sh_linker_dl_fini_cbs_lock = PTHREAD_RWLOCK_INITIALIZER;
 
-#if SH_UTIL_COMPATIBLE_WITH_ARM_ANDROID_4_X
+#ifdef SH_CONFIG_COMPATIBLE_WITH_ARM_ANDROID_4_X
 
 // == Android 4.x. for dlopen() interceptor and post-callback
 static bool sh_linker_dlopen_hook_tried = false;
@@ -107,7 +113,7 @@ __attribute__((constructor)) static void sh_linker_ctor(void) {
 #endif
 
 static const char *sh_linker_match_dlfcn(uintptr_t target_addr) {
-#if SH_UTIL_COMPATIBLE_WITH_ARM_ANDROID_4_X
+#ifdef SH_CONFIG_COMPATIBLE_WITH_ARM_ANDROID_4_X
   if (__predict_false(sh_util_get_api_level() < __ANDROID_API_L__))
     for (size_t i = 0; i < sizeof(sh_linker_dlfcn) / sizeof(sh_linker_dlfcn[0]); i++)
       if (~sh_linker_dlfcn[i] == target_addr) return sh_linker_dlfcn_name[i];
@@ -117,20 +123,6 @@ static const char *sh_linker_match_dlfcn(uintptr_t target_addr) {
 
   return NULL;
 }
-
-#if SH_UTIL_COMPATIBLE_WITH_ARM_ANDROID_4_X
-bool sh_linker_need_to_pre_register(uintptr_t target_addr) {
-  if (SHADOWHOOK_IS_SHARED_MODE) return false;
-
-  if (__predict_false(sh_util_get_api_level() < __ANDROID_API_L__)) {
-    if (sh_linker_dlopen_hook_tried) return false;
-    if (target_addr == ~sh_linker_dlfcn[0]) return true;
-    return false;
-  } else {
-    return false;
-  }
-}
-#endif
 
 static void *sh_linker_get_base_addr(xdl_info_t *dlinfo) {
   uintptr_t vaddr_min = UINTPTR_MAX;
@@ -163,20 +155,13 @@ static bool sh_linker_check_arch(xdl_info_t *dlinfo) {
   return true;
 }
 
-#if SH_UTIL_COMPATIBLE_WITH_ARM_ANDROID_4_X
+#ifdef SH_CONFIG_COMPATIBLE_WITH_ARM_ANDROID_4_X
 
 typedef void *(*sh_linker_proxy_dlopen_t)(const char *, int);
 static sh_linker_proxy_dlopen_t sh_linker_orig_dlopen;
 static void *sh_linker_proxy_dlopen(const char *filename, int flag) {
-  void *handle;
-  if (SHADOWHOOK_IS_SHARED_MODE)
-    handle = SHADOWHOOK_CALL_PREV(sh_linker_proxy_dlopen, sh_linker_proxy_dlopen_t, filename, flag);
-  else
-    handle = sh_linker_orig_dlopen(filename, flag);
-
-  if (__predict_true(NULL != handle)) sh_linker_dlopen_post();
-
-  SHADOWHOOK_POP_STACK();
+  void *handle = sh_linker_orig_dlopen(filename, flag);
+  if (NULL != handle) sh_linker_dlopen_post();
   return handle;
 }
 
@@ -192,15 +177,11 @@ int sh_linker_register_dlopen_post_callback(sh_linker_dlopen_post_t post) {
   sh_linker_dlopen_post = post;
 
   // get dlinfo
-  void *handle = xdl_open(SH_LINKER_BASENAME, XDL_DEFAULT);
-  if (__predict_false(NULL == handle)) goto end;
+  void *handle = sh_xdl_open(SH_LINKER_BASENAME);
+  if (__predict_false(NULL == handle || SH_XDL_CRASH == handle)) goto end;
   xdl_info_t dlinfo;
   xdl_info(handle, XDL_DI_DLINFO, &dlinfo);
   xdl_close(handle);
-  dlinfo.dli_fname = SH_LINKER_BASENAME;
-  dlinfo.dli_sname = sh_linker_dlfcn_name[0];
-  dlinfo.dli_saddr = (void *)~sh_linker_dlfcn[0];
-  dlinfo.dli_ssize = 4;
 
   // check arch
   if (!sh_linker_check_arch(&dlinfo)) {
@@ -208,17 +189,26 @@ int sh_linker_register_dlopen_post_callback(sh_linker_dlopen_post_t post) {
     goto end;
   }
 
+  sh_addr_info_t addr_info;
+  addr_info.dli_fbase = dlinfo.dli_fbase;
+  addr_info.dli_fname = SH_LINKER_BASENAME;
+  addr_info.dlpi_phdr = dlinfo.dlpi_phdr;
+  addr_info.dlpi_phnum = dlinfo.dlpi_phnum;
+  addr_info.is_sym_addr = true;
+  addr_info.is_proc_start = true;
+  addr_info.dli_saddr = (void *)~sh_linker_dlfcn[0];
+  addr_info.dli_ssize = 4;
+
   // do hook
-  int (*hook)(uintptr_t, uintptr_t, uintptr_t *, size_t *, xdl_info_t *) =
-      SHADOWHOOK_IS_SHARED_MODE ? sh_switch_hook : sh_switch_hook_invisible;
-  size_t backup_len = 0;
-  int r = hook((uintptr_t)dlinfo.dli_saddr, (uintptr_t)sh_linker_proxy_dlopen,
-               (uintptr_t *)&sh_linker_orig_dlopen, &backup_len, &dlinfo);
+  sh_recorder_trace_t trace = SH_RECORDER_TRACE_INITIALIZER;
+  int r =
+      sh_switch_hook_invisible((uintptr_t)addr_info.dli_saddr, &addr_info, (uintptr_t)sh_linker_proxy_dlopen,
+                               (uintptr_t *)&sh_linker_orig_dlopen, &trace);
 
   // do record
-  sh_recorder_add_hook(r, true, (uintptr_t)dlinfo.dli_saddr, SH_LINKER_BASENAME, dlinfo.dli_sname,
-                       (uintptr_t)sh_linker_proxy_dlopen, backup_len, UINTPTR_MAX,
-                       (uintptr_t)(__builtin_return_address(0)));
+  sh_recorder_add_op(r, SH_RECORDER_OP_HOOK_INVISIBLE_SYM_ADDR, (uintptr_t)addr_info.dli_saddr,
+                     SH_LINKER_BASENAME, sh_linker_dlfcn_name[0], (uintptr_t)sh_linker_proxy_dlopen,
+                     SHADOWHOOK_HOOK_DEFAULT, UINTPTR_MAX, 0, SH_LINKER_SHADOWHOOK_BASE_NAME, &trace);
   if (0 != r) goto end;
 
   // OK
@@ -248,7 +238,7 @@ end:
 //  // ......
 //};
 static int sh_linker_soinfo_memory_scan_pre(void *soinfo) {
-  void *handle = xdl_open(SH_LINKER_NOTHING_SO_NAME, XDL_DEFAULT);
+  void *handle = xdl_open(SH_LINKER_SHADOWHOOK_NOTHING_BASE_NAME, XDL_DEFAULT);
   if (NULL == handle) {
     SH_LOG_ERROR("linker: memory_scan_pre, NULL == handle");
     return -1;
@@ -312,7 +302,15 @@ static int sh_linker_soinfo_memory_scan_pre(void *soinfo) {
         val_2 == l_ld && val_5 == 0 && val_6 == val_0) {
       bool l_name_matched = false;
       SH_SIG_TRY(SIGSEGV, SIGBUS) {
-        l_name_matched = sh_util_ends_with((const char *)val_1, SH_LINKER_NOTHING_SO_NAME);
+        l_name_matched = sh_util_ends_with((const char *)val_1, SH_LINKER_SHADOWHOOK_NOTHING_BASE_NAME);
+#if __ANDROID_API__ <= __ANDROID_API_M__
+        if (!l_name_matched && sh_util_get_api_level() == __ANDROID_API_M__) {
+          if (sh_util_ends_with((const char *)val_1, ".apk") &&
+              sh_util_starts_with(dlinfo.dli_fname, (const char *)val_1)) {
+            l_name_matched = true;
+          }
+        }
+#endif
       }
       SH_SIG_CATCH() {
         l_name_matched = false;
@@ -368,11 +366,52 @@ static void sh_linker_soinfo_memory_scan_post(void *soinfo) {
   }
 }
 
-static void sh_linker_soinfo_to_dlinfo(void *soinfo, struct dl_phdr_info *dlinfo) {
+static void sh_linker_soinfo_to_dlinfo(void *soinfo, struct dl_phdr_info *dlinfo, char *fixed_name,
+                                       size_t fixed_name_len) {
   dlinfo->dlpi_addr = *((ElfW(Addr) *)((uintptr_t)soinfo + sh_linker_soinfo_offset_load_bias));
   dlinfo->dlpi_name = *((const char **)((uintptr_t)soinfo + sh_linker_soinfo_offset_name));
   dlinfo->dlpi_phdr = *((const ElfW(Phdr) **)((uintptr_t)soinfo + sh_linker_soinfo_offset_phdr));
   dlinfo->dlpi_phnum = (ElfW(Half))(*((size_t *)((uintptr_t)soinfo + sh_linker_soinfo_offset_phnum)));
+
+#if __ANDROID_API__ <= __ANDROID_API_M__
+  if (sh_util_get_api_level() == __ANDROID_API_M__ && NULL != fixed_name &&
+      sh_util_ends_with(dlinfo->dlpi_name, ".apk")) {
+    // find .dynamic
+    ElfW(Dyn) *dynamic = NULL;
+    for (size_t i = 0; i < dlinfo->dlpi_phnum; i++) {
+      const ElfW(Phdr) *phdr = &(dlinfo->dlpi_phdr[i]);
+      if (PT_DYNAMIC == phdr->p_type) {
+        dynamic = (ElfW(Dyn) *)(dlinfo->dlpi_addr + phdr->p_vaddr);
+        break;
+      }
+    }
+
+    // add '!/lib/<ABI>/<lib_name>' suffix
+    if (NULL != dynamic) {
+      const char *dynstr = NULL;
+      ssize_t soname_off = -1;
+      for (ElfW(Dyn) *entry = dynamic; entry && entry->d_tag != DT_NULL; entry++) {
+        switch (entry->d_tag) {
+          case DT_STRTAB:
+            dynstr = (const char *)(dlinfo->dlpi_addr + entry->d_un.d_ptr);
+            break;
+          case DT_SONAME:
+            soname_off = (ssize_t)entry->d_un.d_val;
+            break;
+          default:
+            break;
+        }
+      }
+      if (NULL != dynstr && soname_off >= 0) {
+        snprintf(fixed_name, fixed_name_len, "%s!/lib/" SH_LINKER_ABI_STR "/%s", dlinfo->dlpi_name,
+                 dynstr + (size_t)soname_off);
+        dlinfo->dlpi_name = fixed_name;
+      }
+    }
+  }
+#else
+  (void)fixed_name, (void)fixed_name_len;
+#endif
 }
 
 static bool sh_linker_soinfo_is_loading(void *soinfo) {
@@ -381,19 +420,26 @@ static bool sh_linker_soinfo_is_loading(void *soinfo) {
 
 typedef void (*sh_linker_proxy_soinfo_call_ctors_t)(void *);
 static sh_linker_proxy_soinfo_call_ctors_t sh_linker_orig_soinfo_call_ctors;
-static void sh_linker_proxy_soinfo_call_ctors(void *soinfo) {
+void shadowhook_proxy_android_linker_soinfo_call_constructors(void *soinfo) {
   sh_linker_dl_info_cb_t *cb;
   struct dl_phdr_info dlinfo;
   bool do_callbacks = false;
   bool do_memory_scan_pre_ok = false;
   pid_t scan_tid = __atomic_load_n(&sh_linker_soinfo_offset_scan_tid, __ATOMIC_ACQUIRE);
+#if __ANDROID_API__ <= __ANDROID_API_M__
+  char buf[1024];
+#endif
 
   if (__predict_true(0 == scan_tid)) {
-    if (__predict_true(__atomic_load_n(&sh_linker_soinfo_offset_scan_ok, __ATOMIC_RELAXED))) {
+    if (__predict_true(__atomic_load_n(&sh_linker_soinfo_offset_scan_ok, __ATOMIC_ACQUIRE))) {
       if (sh_linker_soinfo_is_loading(soinfo) && !TAILQ_EMPTY(&sh_linker_dl_init_cbs)) {
         // do pre-callbacks
         do_callbacks = true;
-        sh_linker_soinfo_to_dlinfo(soinfo, &dlinfo);
+#if __ANDROID_API__ <= __ANDROID_API_M__
+        sh_linker_soinfo_to_dlinfo(soinfo, &dlinfo, buf, sizeof(buf));
+#else
+        sh_linker_soinfo_to_dlinfo(soinfo, &dlinfo, NULL, 0);
+#endif
 
         SH_LOG_INFO("linker: call_ctors pre, load_bias %" PRIxPTR ", name %s", (uintptr_t)dlinfo.dlpi_addr,
                     dlinfo.dlpi_name);
@@ -411,10 +457,7 @@ static void sh_linker_proxy_soinfo_call_ctors(void *soinfo) {
     }
   }
 
-  if (SHADOWHOOK_IS_SHARED_MODE)
-    SHADOWHOOK_CALL_PREV(sh_linker_proxy_soinfo_call_ctors, sh_linker_proxy_soinfo_call_ctors_t, soinfo);
-  else
-    sh_linker_orig_soinfo_call_ctors(soinfo);
+  sh_linker_orig_soinfo_call_ctors(soinfo);
 
   if (do_callbacks) {
     // do post-callbacks
@@ -431,21 +474,26 @@ static void sh_linker_proxy_soinfo_call_ctors(void *soinfo) {
       sh_linker_soinfo_memory_scan_post(soinfo);
     }
   }
-
-  SHADOWHOOK_POP_STACK();
 }
 
 typedef void (*sh_linker_proxy_soinfo_call_dtors_t)(void *);
 static sh_linker_proxy_soinfo_call_dtors_t sh_linker_orig_soinfo_call_dtors;
-static void sh_linker_proxy_soinfo_call_dtors(void *soinfo) {
+void shadowhook_proxy_android_linker_soinfo_call_destructors(void *soinfo) {
   sh_linker_dl_info_cb_t *cb;
   struct dl_phdr_info dlinfo;
   bool do_callbacks = false;
+#if __ANDROID_API__ <= __ANDROID_API_M__
+  char buf[1024];
+#endif
 
   if (__predict_true(0 == __atomic_load_n(&sh_linker_soinfo_offset_scan_tid, __ATOMIC_ACQUIRE))) {
-    if (__predict_true(__atomic_load_n(&sh_linker_soinfo_offset_scan_ok, __ATOMIC_RELAXED))) {
+    if (__predict_true(__atomic_load_n(&sh_linker_soinfo_offset_scan_ok, __ATOMIC_ACQUIRE))) {
       if (!TAILQ_EMPTY(&sh_linker_dl_init_cbs)) {
-        sh_linker_soinfo_to_dlinfo(soinfo, &dlinfo);
+#if __ANDROID_API__ <= __ANDROID_API_M__
+        sh_linker_soinfo_to_dlinfo(soinfo, &dlinfo, buf, sizeof(buf));
+#else
+        sh_linker_soinfo_to_dlinfo(soinfo, &dlinfo, NULL, 0);
+#endif
 
         // The following check is used to ignore: soinfo::call_destructors() call
         // when the linker encounters an error while loading the ELF.
@@ -466,10 +514,7 @@ static void sh_linker_proxy_soinfo_call_dtors(void *soinfo) {
     }
   }
 
-  if (SHADOWHOOK_IS_SHARED_MODE)
-    SHADOWHOOK_CALL_PREV(sh_linker_proxy_soinfo_call_dtors, sh_linker_proxy_soinfo_call_dtors_t, soinfo);
-  else
-    sh_linker_orig_soinfo_call_dtors(soinfo);
+  sh_linker_orig_soinfo_call_dtors(soinfo);
 
   if (do_callbacks) {
     // do post-callbacks
@@ -481,19 +526,17 @@ static void sh_linker_proxy_soinfo_call_dtors(void *soinfo) {
     }
     pthread_rwlock_unlock(&sh_linker_dl_fini_cbs_lock);
   }
-
-  SHADOWHOOK_POP_STACK();
 }
 
-static int sh_linker_hook_call_ctors_dtors(xdl_info_t *call_constructors_dlinfo,
-                                           xdl_info_t *call_destructors_dlinfo, pthread_mutex_t *g_dl_mutex) {
+static int sh_linker_hook_call_ctors_dtors(sh_addr_info_t *call_ctors_addr_info,
+                                           sh_addr_info_t *call_dtors_addr_info,
+                                           pthread_mutex_t *g_dl_mutex) {
   int r = -1;
   int r_hook_ctors = INT_MAX;
   int r_hook_dtors = INT_MAX;
-  size_t backup_len_ctors = 0;
-  size_t backup_len_dtors = 0;
-  int (*hook)(uintptr_t, uintptr_t, uintptr_t *, size_t *, xdl_info_t *) =
-      SHADOWHOOK_IS_SHARED_MODE ? sh_switch_hook : sh_switch_hook_invisible;
+  sh_recorder_trace_t trace_ctors = SH_RECORDER_TRACE_INITIALIZER;
+  sh_recorder_trace_t trace_dtors = SH_RECORDER_TRACE_INITIALIZER;
+  int api_level = sh_util_get_api_level();
 
 #if !SH_LINKER_HOOK_WITH_DL_MUTEX
   (void)g_dl_mutex;
@@ -504,10 +547,10 @@ static int sh_linker_hook_call_ctors_dtors(xdl_info_t *call_constructors_dlinfo,
 #endif
 
   // hook soinfo::call_constructors()
-  SH_LOG_INFO("linker: hook soinfo::call_constructors");
-  r_hook_ctors =
-      hook((uintptr_t)call_constructors_dlinfo->dli_saddr, (uintptr_t)sh_linker_proxy_soinfo_call_ctors,
-           (uintptr_t *)&sh_linker_orig_soinfo_call_ctors, &backup_len_ctors, call_constructors_dlinfo);
+  SH_LOG_INFO("linker: hook(invisible) soinfo::call_constructors");
+  r_hook_ctors = sh_switch_hook_invisible((uintptr_t)call_ctors_addr_info->dli_saddr, call_ctors_addr_info,
+                                          (uintptr_t)shadowhook_proxy_android_linker_soinfo_call_constructors,
+                                          (uintptr_t *)&sh_linker_orig_soinfo_call_ctors, &trace_ctors);
   if (__predict_false(0 != r_hook_ctors)) {
 #if SH_LINKER_HOOK_WITH_DL_MUTEX
     pthread_mutex_unlock(g_dl_mutex);
@@ -516,10 +559,10 @@ static int sh_linker_hook_call_ctors_dtors(xdl_info_t *call_constructors_dlinfo,
   }
 
   // hook soinfo::call_destructors()
-  SH_LOG_INFO("linker: hook soinfo::call_destructors");
-  r_hook_dtors =
-      hook((uintptr_t)call_destructors_dlinfo->dli_saddr, (uintptr_t)sh_linker_proxy_soinfo_call_dtors,
-           (uintptr_t *)&sh_linker_orig_soinfo_call_dtors, &backup_len_dtors, call_destructors_dlinfo);
+  SH_LOG_INFO("linker: hook(invisible) soinfo::call_destructors");
+  r_hook_dtors = sh_switch_hook_invisible((uintptr_t)call_dtors_addr_info->dli_saddr, call_dtors_addr_info,
+                                          (uintptr_t)shadowhook_proxy_android_linker_soinfo_call_destructors,
+                                          (uintptr_t *)&sh_linker_orig_soinfo_call_dtors, &trace_dtors);
   if (__predict_false(0 != r_hook_dtors)) {
 #if SH_LINKER_HOOK_WITH_DL_MUTEX
     pthread_mutex_unlock(g_dl_mutex);
@@ -533,7 +576,7 @@ static int sh_linker_hook_call_ctors_dtors(xdl_info_t *call_constructors_dlinfo,
 
   // do memory scan for struct soinfo
   __atomic_store_n(&sh_linker_soinfo_offset_scan_tid, gettid(), __ATOMIC_RELEASE);
-  void *handle = dlopen(SH_LINKER_NOTHING_SO_NAME, RTLD_NOW);
+  void *handle = dlopen(SH_LINKER_SHADOWHOOK_NOTHING_BASE_NAME, RTLD_NOW);
   if (__predict_true(NULL != handle)) dlclose(handle);
   __atomic_store_n(&sh_linker_soinfo_offset_scan_tid, 0, __ATOMIC_RELEASE);
   if (__predict_false(NULL == handle)) {
@@ -551,26 +594,30 @@ static int sh_linker_hook_call_ctors_dtors(xdl_info_t *call_constructors_dlinfo,
 end:
   // do records
   if (INT_MAX != r_hook_ctors)
-    sh_recorder_add_hook(r_hook_ctors, true, (uintptr_t)call_constructors_dlinfo->dli_saddr,
-                         call_constructors_dlinfo->dli_fname, call_constructors_dlinfo->dli_sname,
-                         (uintptr_t)sh_linker_proxy_soinfo_call_ctors, backup_len_ctors, UINTPTR_MAX,
-                         (uintptr_t)(__builtin_return_address(0)));
+    sh_recorder_add_op(r_hook_ctors, SH_RECORDER_OP_HOOK_INVISIBLE_SYM_ADDR,
+                       (uintptr_t)call_ctors_addr_info->dli_saddr, SH_LINKER_BASENAME,
+                       api_level >= __ANDROID_API_M__ ? SH_LINKER_SYM_CALL_CONSTRUCTORS_M
+                                                      : SH_LINKER_SYM_CALL_CONSTRUCTORS_L,
+                       (uintptr_t)shadowhook_proxy_android_linker_soinfo_call_constructors,
+                       SHADOWHOOK_HOOK_DEFAULT, UINTPTR_MAX, 0, SH_LINKER_SHADOWHOOK_BASE_NAME, &trace_ctors);
   if (INT_MAX != r_hook_dtors)
-    sh_recorder_add_hook(r_hook_dtors, true, (uintptr_t)call_destructors_dlinfo->dli_saddr,
-                         call_destructors_dlinfo->dli_fname, call_destructors_dlinfo->dli_sname,
-                         (uintptr_t)sh_linker_proxy_soinfo_call_dtors, backup_len_dtors, UINTPTR_MAX,
-                         (uintptr_t)(__builtin_return_address(0)));
+    sh_recorder_add_op(
+        r_hook_dtors, SH_RECORDER_OP_HOOK_INVISIBLE_SYM_ADDR, (uintptr_t)call_dtors_addr_info->dli_saddr,
+        SH_LINKER_BASENAME,
+        api_level >= __ANDROID_API_M__ ? SH_LINKER_SYM_CALL_DESTRUCTORS_M : SH_LINKER_SYM_CALL_DESTRUCTORS_L,
+        (uintptr_t)shadowhook_proxy_android_linker_soinfo_call_destructors, SHADOWHOOK_HOOK_DEFAULT,
+        UINTPTR_MAX, 0, SH_LINKER_SHADOWHOOK_BASE_NAME, &trace_dtors);
 
   SH_LOG_INFO("linker: hook ctors and dtors %s", 0 == r ? "OK" : "FAILED");
   return r;
 }
 
-static int sh_linker_get_symbol_info(xdl_info_t *call_constructors_dlinfo,
-                                     xdl_info_t *call_destructors_dlinfo, pthread_mutex_t **g_dl_mutex) {
+static int sh_linker_get_symbol_info(sh_addr_info_t *call_ctors_addr_info,
+                                     sh_addr_info_t *call_dtors_addr_info, pthread_mutex_t **g_dl_mutex) {
   int api_level = sh_util_get_api_level();
 
-  void *handle = xdl_open(SH_LINKER_BASENAME, XDL_DEFAULT);
-  if (__predict_false(NULL == handle)) return -1;
+  void *handle = sh_xdl_open(SH_LINKER_BASENAME);
+  if (__predict_false(NULL == handle || SH_XDL_CRASH == handle)) return -1;
   int r = -1;
 
   // check arch
@@ -579,22 +626,30 @@ static int sh_linker_get_symbol_info(xdl_info_t *call_constructors_dlinfo,
   if (__predict_false(!sh_linker_check_arch(&linker_dlinfo))) goto end;
 
   // get soinfo::call_constructors()
-  xdl_info_t *dlinfo = call_constructors_dlinfo;
-  xdl_info(handle, XDL_DI_DLINFO, dlinfo);
-  dlinfo->dli_fname = SH_LINKER_BASENAME;
-  dlinfo->dli_sname =
-      api_level >= __ANDROID_API_M__ ? SH_LINKER_SYM_CALL_CONSTRUCTORS_M : SH_LINKER_SYM_CALL_CONSTRUCTORS_L;
-  dlinfo->dli_saddr = xdl_dsym(handle, dlinfo->dli_sname, &(dlinfo->dli_ssize));
-  if (__predict_false(NULL == dlinfo->dli_saddr)) goto end;
+  call_ctors_addr_info->dli_fbase = linker_dlinfo.dli_fbase;
+  call_ctors_addr_info->dli_fname = SH_LINKER_BASENAME;
+  call_ctors_addr_info->dlpi_phdr = linker_dlinfo.dlpi_phdr;
+  call_ctors_addr_info->dlpi_phnum = linker_dlinfo.dlpi_phnum;
+  call_ctors_addr_info->is_sym_addr = true;
+  call_ctors_addr_info->is_proc_start = true;
+  call_ctors_addr_info->dli_saddr = xdl_dsym(
+      handle,
+      api_level >= __ANDROID_API_M__ ? SH_LINKER_SYM_CALL_CONSTRUCTORS_M : SH_LINKER_SYM_CALL_CONSTRUCTORS_L,
+      &(call_ctors_addr_info->dli_ssize));
+  if (__predict_false(NULL == call_ctors_addr_info->dli_saddr)) goto end;
 
   // get soinfo::call_destructors()
-  dlinfo = call_destructors_dlinfo;
-  xdl_info(handle, XDL_DI_DLINFO, dlinfo);
-  dlinfo->dli_fname = SH_LINKER_BASENAME;
-  dlinfo->dli_sname =
-      api_level >= __ANDROID_API_M__ ? SH_LINKER_SYM_CALL_DESTRUCTORS_M : SH_LINKER_SYM_CALL_DESTRUCTORS_L;
-  dlinfo->dli_saddr = xdl_dsym(handle, dlinfo->dli_sname, &(dlinfo->dli_ssize));
-  if (__predict_false(NULL == dlinfo->dli_saddr)) goto end;
+  call_dtors_addr_info->dli_fbase = linker_dlinfo.dli_fbase;
+  call_dtors_addr_info->dli_fname = SH_LINKER_BASENAME;
+  call_dtors_addr_info->dlpi_phdr = linker_dlinfo.dlpi_phdr;
+  call_dtors_addr_info->dlpi_phnum = linker_dlinfo.dlpi_phnum;
+  call_dtors_addr_info->is_sym_addr = true;
+  call_dtors_addr_info->is_proc_start = true;
+  call_dtors_addr_info->dli_saddr = xdl_dsym(
+      handle,
+      api_level >= __ANDROID_API_M__ ? SH_LINKER_SYM_CALL_DESTRUCTORS_M : SH_LINKER_SYM_CALL_DESTRUCTORS_L,
+      &(call_dtors_addr_info->dli_ssize));
+  if (__predict_false(NULL == call_dtors_addr_info->dli_saddr)) goto end;
 
 #if SH_LINKER_HOOK_WITH_DL_MUTEX
   // get g_dl_mutex
@@ -622,18 +677,18 @@ end:
 
 int sh_linker_init(void) {
   // only init for >= Android 5.0
-#if SH_UTIL_COMPATIBLE_WITH_ARM_ANDROID_4_X
-  if (__predict_false(sh_util_get_api_level() < __ANDROID_API_L__)) return 0;
+#ifdef SH_CONFIG_COMPATIBLE_WITH_ARM_ANDROID_4_X
+  int api_level = sh_util_get_api_level();
+  if (__predict_false(api_level < __ANDROID_API_L__)) return 0;
 #endif
 
   // get linker's soinfo::call_constructors(), soinfo::call_destructors() and g_dl_mutex
-  xdl_info_t call_constructors_dlinfo, call_destructors_dlinfo;
+  sh_addr_info_t call_ctors_addr_info, call_dtors_addr_info;
   pthread_mutex_t *g_dl_mutex;
-  if (0 != sh_linker_get_symbol_info(&call_constructors_dlinfo, &call_destructors_dlinfo, &g_dl_mutex))
-    return -1;
+  if (0 != sh_linker_get_symbol_info(&call_ctors_addr_info, &call_dtors_addr_info, &g_dl_mutex)) return -1;
 
   // hook soinfo::call_constructors() and soinfo::call_destructors()
-  return sh_linker_hook_call_ctors_dtors(&call_constructors_dlinfo, &call_destructors_dlinfo, g_dl_mutex);
+  return sh_linker_hook_call_ctors_dtors(&call_ctors_addr_info, &call_dtors_addr_info, g_dl_mutex);
 }
 
 int sh_linker_register_dl_init_callback(shadowhook_dl_info_t pre, shadowhook_dl_info_t post, void *data) {
@@ -718,17 +773,22 @@ int sh_linker_unregister_dl_fini_callback(shadowhook_dl_info_t pre, shadowhook_d
   return 0;
 }
 
-int sh_linker_get_dlinfo_by_addr(void *addr, xdl_info_t *dlinfo, char *lib_name, size_t lib_name_sz,
-                                 char *sym_name, size_t sym_name_sz, bool ignore_symbol_check) {
+int sh_linker_get_addr_info_by_addr(sh_addr_info_t *addr_info, void *addr, bool is_sym_addr,
+                                    bool is_proc_start, bool ignore_sym_info) {
+  sh_linker_free_addr_info(addr_info);
+  memset(addr_info, 0, sizeof(sh_addr_info_t));
+
   // dladdr()
-  bool crashed = false;
-  void *dlcache = NULL;
   int r = 0;
+  void *dlcache = NULL;
+  bool crashed = false;
+  xdl_info_t dlinfo;
+  memset(&dlinfo, 0, sizeof(xdl_info_t));
   if (sh_util_get_api_level() >= __ANDROID_API_L__) {
-    r = xdl_addr4(addr, dlinfo, &dlcache, ignore_symbol_check ? XDL_NON_SYM : XDL_DEFAULT);
+    r = xdl_addr4(addr, &dlinfo, &dlcache, ignore_sym_info ? XDL_NON_SYM : XDL_DEFAULT);
   } else {
     SH_SIG_TRY(SIGSEGV, SIGBUS) {
-      r = xdl_addr4(addr, dlinfo, &dlcache, ignore_symbol_check ? XDL_NON_SYM : XDL_DEFAULT);
+      r = xdl_addr4(addr, &dlinfo, &dlcache, ignore_sym_info ? XDL_NON_SYM : XDL_DEFAULT);
     }
     SH_SIG_CATCH() {
       crashed = true;
@@ -738,48 +798,45 @@ int sh_linker_get_dlinfo_by_addr(void *addr, xdl_info_t *dlinfo, char *lib_name,
   SH_LOG_INFO(
       "linker: get dlinfo by target addr: target_addr %p, sym_name %s, sym_sz %zu, load_bias %" PRIxPTR
       ", pathname %s",
-      addr, NULL == dlinfo->dli_sname ? "(NULL)" : dlinfo->dli_sname, dlinfo->dli_ssize,
-      (uintptr_t)dlinfo->dli_fbase, NULL == dlinfo->dli_fname ? "(NULL)" : dlinfo->dli_fname);
+      addr, NULL == dlinfo.dli_sname ? "(NULL)" : dlinfo.dli_sname, dlinfo.dli_ssize,
+      (uintptr_t)dlinfo.dli_fbase, NULL == dlinfo.dli_fname ? "(NULL)" : dlinfo.dli_fname);
 
   // check error
   if (crashed) {
     r = SHADOWHOOK_ERRNO_HOOK_DLADDR_CRASH;
     goto end;
   }
-  if (0 == r || NULL == dlinfo->dli_fname) {
+  if (0 == r || NULL == dlinfo.dli_fbase) {
     r = SHADOWHOOK_ERRNO_HOOK_DLINFO;
     goto end;
   }
-  if (!sh_linker_check_arch(dlinfo)) {
+  if (!sh_linker_check_arch(&dlinfo)) {
     r = SHADOWHOOK_ERRNO_ELF_ARCH_MISMATCH;
     goto end;
   }
 
-  if (NULL == dlinfo->dli_sname) {
-    if (ignore_symbol_check) {
-      dlinfo->dli_saddr = addr;
-      dlinfo->dli_sname = "unknown";
-      dlinfo->dli_ssize = 1024;  // big enough
-    } else {
-      const char *matched_dlfcn_name = NULL;
-      if (NULL == (matched_dlfcn_name = sh_linker_match_dlfcn((uintptr_t)addr))) {
-        r = SHADOWHOOK_ERRNO_HOOK_DLINFO;
-        goto end;
-      } else {
-        dlinfo->dli_saddr = addr;
-        dlinfo->dli_sname = matched_dlfcn_name;
-        dlinfo->dli_ssize = 4;  // safe length, only relative jumps are allowed
-        SH_LOG_INFO("linker: match dlfcn, target_addr %p, sym_name %s", addr, matched_dlfcn_name);
-      }
+  if (!ignore_sym_info && 0 == dlinfo.dli_saddr) {
+    const char *matched_dlfcn_name = sh_linker_match_dlfcn((uintptr_t)addr);
+    if (NULL == matched_dlfcn_name) {
+      r = SHADOWHOOK_ERRNO_HOOK_DLINFO;
+      goto end;
     }
-  }
-  if (0 == dlinfo->dli_ssize) {
-    r = SHADOWHOOK_ERRNO_HOOK_SYMSZ;
-    goto end;
+    dlinfo.dli_saddr = addr;
+    dlinfo.dli_ssize = 4;  // safe length, only relative jumps are allowed
+    SH_LOG_INFO("linker: match dlfcn, target_addr %p, sym_name %s", addr, matched_dlfcn_name);
   }
 
-  if (NULL != lib_name) strlcpy(lib_name, dlinfo->dli_fname, lib_name_sz);
-  if (NULL != sym_name) strlcpy(sym_name, dlinfo->dli_sname, sym_name_sz);
+  // OK
+  if (NULL != dlinfo.dli_fname) {
+    if (NULL == (addr_info->dli_fname = strdup(dlinfo.dli_fname))) return SHADOWHOOK_ERRNO_OOM;
+  }
+  addr_info->dli_fbase = dlinfo.dli_fbase;
+  addr_info->dli_saddr = dlinfo.dli_saddr;
+  addr_info->dli_ssize = dlinfo.dli_ssize;
+  addr_info->dlpi_phdr = dlinfo.dlpi_phdr;
+  addr_info->dlpi_phnum = dlinfo.dlpi_phnum;
+  addr_info->is_sym_addr = is_sym_addr;
+  addr_info->is_proc_start = is_proc_start;
   r = 0;
 
 end:
@@ -787,58 +844,122 @@ end:
   return r;
 }
 
-int sh_linker_get_dlinfo_by_sym_name(const char *lib_name, const char *sym_name, xdl_info_t *dlinfo,
-                                     char *real_lib_name, size_t real_lib_name_sz) {
+int sh_linker_get_addr_info_by_name(sh_addr_info_t *addr_info, const char *lib_name, const char *sym_name) {
+  sh_linker_free_addr_info(addr_info);
+  memset(addr_info, 0, sizeof(sh_addr_info_t));
+
   // open library
-  bool crashed = false;
-  void *handle = NULL;
-  if (sh_util_get_api_level() >= __ANDROID_API_L__) {
-    handle = xdl_open(lib_name, XDL_DEFAULT);
-  } else {
-    SH_SIG_TRY(SIGSEGV, SIGBUS) {
-      handle = xdl_open(lib_name, XDL_DEFAULT);
-    }
-    SH_SIG_CATCH() {
-      crashed = true;
-    }
-    SH_SIG_EXIT
-  }
-  if (crashed) return SHADOWHOOK_ERRNO_HOOK_DLOPEN_CRASH;
+  void *handle = sh_xdl_open(lib_name);
+  if (SH_XDL_CRASH == handle) return SHADOWHOOK_ERRNO_HOOK_DLOPEN_CRASH;
   if (NULL == handle) return SHADOWHOOK_ERRNO_PENDING;
 
   // get dlinfo
-  xdl_info(handle, XDL_DI_DLINFO, (void *)dlinfo);
+  xdl_info_t dlinfo;
+  xdl_info(handle, XDL_DI_DLINFO, (void *)&dlinfo);
 
   // check error
-  if (!sh_linker_check_arch(dlinfo)) {
+  if (!sh_linker_check_arch(&dlinfo)) {
     xdl_close(handle);
     return SHADOWHOOK_ERRNO_ELF_ARCH_MISMATCH;
   }
 
   // lookup symbol address
-  crashed = false;
-  void *addr = NULL;
   size_t sym_size = 0;
-  SH_SIG_TRY(SIGSEGV, SIGBUS) {
-    // do xdl_sym() or xdl_dsym() in an dlclosed-ELF will cause a crash
-    addr = xdl_sym(handle, sym_name, &sym_size);
-    if (NULL == addr) addr = xdl_dsym(handle, sym_name, &sym_size);
-  }
-  SH_SIG_CATCH() {
-    crashed = true;
-  }
-  SH_SIG_EXIT
+  void *sym_addr = sh_xdl_sym(handle, sym_name, &sym_size);
 
   // close library
   xdl_close(handle);
 
-  if (crashed) return SHADOWHOOK_ERRNO_HOOK_DLSYM_CRASH;
-  if (NULL == addr) return SHADOWHOOK_ERRNO_HOOK_DLSYM;
+  if (SH_XDL_CRASH == sym_addr) return SHADOWHOOK_ERRNO_HOOK_DLSYM_CRASH;
+  if (NULL == sym_addr) return SHADOWHOOK_ERRNO_HOOK_DLSYM;
 
-  dlinfo->dli_fname = lib_name;
-  dlinfo->dli_sname = sym_name;
-  dlinfo->dli_saddr = addr;
-  dlinfo->dli_ssize = sym_size;
-  if (NULL != real_lib_name) strlcpy(real_lib_name, dlinfo->dli_fname, real_lib_name_sz);
+  if (NULL == (addr_info->dli_fname = strdup(lib_name))) return SHADOWHOOK_ERRNO_OOM;
+  addr_info->dli_fbase = dlinfo.dli_fbase;
+  addr_info->dli_saddr = sym_addr;
+  addr_info->dli_ssize = sym_size;
+  addr_info->dlpi_phdr = dlinfo.dlpi_phdr;
+  addr_info->dlpi_phnum = dlinfo.dlpi_phnum;
+  addr_info->is_sym_addr = true;
+  addr_info->is_proc_start = true;
   return 0;
+}
+
+int sh_linker_get_addr_info_by_handle(sh_addr_info_t *addr_info, void **cached_handle,
+                                      struct dl_phdr_info *info, const char *sym_name) {
+  sh_linker_free_addr_info(addr_info);
+  memset(addr_info, 0, sizeof(sh_addr_info_t));
+
+  // open library
+  void *handle;
+  if (NULL != *cached_handle) {
+    handle = *cached_handle;
+  } else {
+    handle = xdl_open2(info);
+    if (NULL == handle) return SHADOWHOOK_ERRNO_OOM;
+  }
+
+  // get dlinfo
+  xdl_info_t dlinfo;
+  xdl_info(handle, XDL_DI_DLINFO, (void *)&dlinfo);
+
+  // check error
+  if (!sh_linker_check_arch(&dlinfo)) {
+    xdl_close(handle);
+    return SHADOWHOOK_ERRNO_ELF_ARCH_MISMATCH;
+  }
+
+  *cached_handle = handle;
+
+  // lookup symbol address
+  size_t sym_size = 0;
+  void *sym_addr = sh_xdl_sym(handle, sym_name, &sym_size);
+  if (SH_XDL_CRASH == sym_addr) return SHADOWHOOK_ERRNO_HOOK_DLSYM_CRASH;
+  if (NULL == sym_addr) return SHADOWHOOK_ERRNO_HOOK_DLSYM;
+
+  if (NULL != dlinfo.dli_fname) {
+    if (NULL == (addr_info->dli_fname = strdup(dlinfo.dli_fname))) return SHADOWHOOK_ERRNO_OOM;
+  }
+  addr_info->dli_fbase = dlinfo.dli_fbase;
+  addr_info->dli_saddr = sym_addr;
+  addr_info->dli_ssize = sym_size;
+  addr_info->dlpi_phdr = dlinfo.dlpi_phdr;
+  addr_info->dlpi_phnum = dlinfo.dlpi_phnum;
+  addr_info->is_sym_addr = true;
+  addr_info->is_proc_start = true;
+  return 0;
+}
+
+void sh_linker_close_handle(void *cached_handle) {
+  if (NULL != cached_handle) xdl_close(cached_handle);
+}
+
+void sh_linker_free_addr_info(sh_addr_info_t *addr_info) {
+  if (NULL != addr_info->dli_fname) {
+    free(addr_info->dli_fname);
+    addr_info->dli_fname = NULL;
+  }
+}
+
+int sh_linker_copy_addr_info(sh_addr_info_t *addr_info, sh_addr_info_t *copy) {
+  memcpy(copy, addr_info, sizeof(sh_addr_info_t));
+  if (NULL != addr_info->dli_fname) {
+    copy->dli_fname = strdup(addr_info->dli_fname);
+    if (NULL == copy->dli_fname) return SHADOWHOOK_ERRNO_OOM;
+  }
+  return 0;
+}
+
+bool sh_linker_is_addr_in_elf_pt_load(uintptr_t addr, void *dli_fbase, const ElfW(Phdr) *dlpi_phdr,
+                                      size_t dlpi_phnum) {
+  if (addr < (uintptr_t)dli_fbase) return false;
+
+  uintptr_t vaddr = addr - (uintptr_t)dli_fbase;
+  for (size_t i = 0; i < dlpi_phnum; i++) {
+    const ElfW(Phdr) *phdr = &dlpi_phdr[i];
+    if (PT_LOAD != phdr->p_type) continue;
+
+    if (phdr->p_vaddr <= vaddr && vaddr < phdr->p_vaddr + phdr->p_memsz) return true;
+  }
+
+  return false;
 }

@@ -1,4 +1,4 @@
-// Copyright (c) 2021-2024 ByteDance Inc.
+// Copyright (c) 2021-2026 ByteDance Inc.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal
@@ -19,17 +19,16 @@
 // SOFTWARE.
 //
 
-// Created by Kelun Cai (caikelun@bytedance.com) on 2021-04-11.
+// Created by Kelun Cai (caikelun@bytedance.com) on 2026-01-07.
 
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#include "xdl.h"
+#define SH_XDL_CRASH ((void *)UINTPTR_MAX)
 
-void sh_exit_init(void);
-
-int sh_exit_alloc(uintptr_t *exit_addr, uint16_t *exit_type, uintptr_t pc, xdl_info_t *dlinfo, uint8_t *exit,
-                  size_t exit_len, size_t range_low, size_t range_high);
-int sh_exit_free(uintptr_t exit_addr, uint16_t exit_type, uint8_t *exit, size_t exit_len);
-void sh_exit_free_after_dlclose(uintptr_t exit_addr, uint16_t exit_type);
+void *sh_xdl_open(const char *lib_name);
+void *sh_xdl_sym(void *handle, const char *sym_name, size_t *symbol_size);
+void *sh_xdl_sym_dynsym(void *handle, const char *sym_name, size_t *symbol_size);
+void *sh_xdl_sym_symtab(void *handle, const char *sym_name, size_t *symbol_size);
