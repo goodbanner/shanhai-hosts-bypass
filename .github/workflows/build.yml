@@ -9,12 +9,15 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # This repo uses SHA-256 object format; checkout by hash fails on
-          # Actions, so fetch the branch name instead.
-          ref: main
-          fetch-depth: 1
+      # This repo uses SHA-256 object format, which actions/checkout cannot
+      # handle (runner git is SHA-1). Fetch the source as a tarball instead.
+      - name: Fetch source tarball
+        run: |
+          curl -L --retry 3 -o /tmp/src.tar.gz \
+            https://codeload.github.com/goodbanner/shanhai-hosts-bypass/tar.gz/refs/heads/main
+          tar xzf /tmp/src.tar.gz -C /tmp
+          cp -a /tmp/shanhai-hosts-bypass-main/. "$GITHUB_WORKSPACE/"
+          ls -la "$GITHUB_WORKSPACE"
 
       - name: Set up Java 17
         uses: actions/setup-java@v4

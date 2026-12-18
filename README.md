@@ -1,0 +1,70 @@
+# shanhai-hosts-bypass
+
+让山海 xiezhi 放行名单里的 App 真正绕过 hosts 广告污染的 Zygisk 模块。
+
+## 为什么需要它
+
+山海 xiezhi 把污染 hosts（76726 行）**全局 bind 挂载**到 `/system/etc/hosts`。Android 的 DNS 解析走 `getaddrinfo() → binder → netd`，netd 读的是全局污染 hosts，因此：
+
+- 在 App 自己的 mount ns 里 `umount /system/etc/hosts` **无效**（App 文件变干净了，但 netd 仍返回 127.0.0.1）——已实测证伪。
+- xiezhi 的 `allow_apps.list` 只豁免 HTTPDNS 防火墙，不影响 hosts 域名拦截。
+
+真正有效的做法：**在放行 App 进程内 inline hook `getaddrinfo()`，把域名解析交给一个 root companion 进程用裸 UDP DNS 查询**，拿到真实 A 记录返回给 App。App 自己（untrusted_app uid）直连 UDP 53 / DoH 会被 netd 的 eBPF 按 uid 拦截，所以必须由 root companion 代查。
+
+## 架构
+
+```
+放行 App 进程                          Zygisk root companion
+  getaddrinfo("doubleclick.net")  --socket-->  裸 UDP DNS 查询 8.8.8.8:53
+        |                                           |
+        <--- 真实 A 记录 173.194.x.x --------------  |
+  build_ai() 返回给 App                        (root 权限，不受 eBPF 限制)
+```
+
+- Zygisk module (`REGISTER_ZYGISK_MODULE`)：`preAppSpecialize` 读包名、命中放行名单后 `connectCompanion()` + `exemptFd()`；`postAppSpecialize` 用 shadowhook inline hook libc `getaddrinfo`。
+- Root companion (`REGISTER_ZYGISK_COMPANION`)：收 `hostname\0`，返回 `count + A 记录`。
+- 绝不调用 `setOption(DLCLOSE_MODULE_LIBRARY)`（hook 代理在本 .so 内）。
+
+## 安装
+
+1. 从 GitHub Actions 的 artifact 下载 `shanhai-hosts-bypass.zip`。
+2. KernelSU → 模块 → 从本地安装 → 选该 zip。
+3. 重启。
+4. 确认启用：`ksud module list | grep shanhai_hosts_bypass`。
+
+## 配置放行名单
+
+`/data/adb/modules/shanhai_hosts_bypass/allow_apps.list`，每行一个包名，`#` 开头为注释，支持 `.suffix` 后缀匹配。默认已含 `com.dshzrw.pop`。修改后**重启对应 App**（或重启手机）生效。
+
+## 验证
+
+见 `verify.sh`。核心判据是 logcat：
+
+```
+logcat -d -s SHBypass
+```
+
+预期看到：
+
+```
+I/SHBypass: allow app=com.dshzrw.pop
+I/SHBypass: getaddrinfo hooked orig=0x...
+I/SHBypass: BYPASS host=doubleclick.net -> 173.194.203.113,173.194.203.101 (count=6)
+```
+
+若 `BYPASS` 行返回的是真实公网 IP 而非 `0.0.0.0/127.0.0.1`，即生效。
+
+## 构建
+
+GitHub Actions 自动构建（NDK r26d，arm64-v8a）。本地构建需 NDK：
+
+```
+ANDROID_NDK=/path/to/ndk ./module/build.sh
+```
+
+## 兼容性与风险
+
+- 仅 arm64-v8a；需要 Zygisk Next（zygisksu）。
+- 只处理 IPv4 A 记录；IPv6-only 的 `getaddrinfo` 请求回落到原实现。
+- companion 查询有超时（每 DNS 1s，App 侧读 3s），超时回落原实现（可能仍被污染），不会卡死 App。
+- hook 仅作用于放行名单包名的进程，其他 App 不受影响。
