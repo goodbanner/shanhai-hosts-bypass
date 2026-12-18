@@ -45,7 +45,7 @@ jobs:
         run: |
           cd module
           mkdir -p out
-          cp -r module.prop allow_apps.list zygisk out/
+          cp -r module.prop allow_apps.list action.sh zygisk out/
           cd out
           zip -r ../shanhai-hosts-bypass.zip .
 
