@@ -335,6 +335,22 @@ static int my_getaddrinfo(const char *node, const char *service,
 
     struct addrinfo *ai = build_ai((uint32_t *)body, cnt, hints, node, service);
     if (!ai) return orig_gai(node, service, hints, res);
+    /* Log what we returned — this is the primary verification signal. */
+    char ips[256] = {0};
+    size_t off = 0;
+    for (int i = 0; i < cnt && off < sizeof(ips) - 24; i++) {
+        struct in_addr in;
+        in.s_addr = ((uint32_t *)body)[i];
+        const char *s = inet_ntoa(in);
+        if (!s) continue;
+        size_t l = strlen(s);
+        if (off + l + 1 >= sizeof(ips)) break;
+        memcpy(ips + off, s, l);
+        off += l;
+        if (i < cnt - 1) ips[off++] = ',';
+        ips[off] = 0;
+    }
+    LOGI("BYPASS host=%s -> %s (count=%d)", node, ips, cnt);
     *res = ai;
     return 0;
 }
