@@ -16,6 +16,8 @@
  * Build: GitHub Actions (NDK r26d, CMake). Never call
  *        setOption(DLCLOSE_MODULE_LIBRARY) — the hook proxy lives in this .so.
  */
+#include <sys/types.h>   /* dev_t / ino_t required by zygisk.hpp */
+
 #include "zygisk.hpp"
 #include "shadowhook/include/shadowhook.h"
 
@@ -229,11 +231,11 @@ static void companion_handler(int fd) {
         memcpy(resp, &be_cnt, 4);
         if (cnt > 0) memcpy(resp + 4, ips, (size_t)cnt * 4);
         size_t total = 4 + (cnt > 0 ? (size_t)cnt * 4 : 0);
-        size_t off = 0;
-        while (off < total) {
-            ssize_t w = send(fd, resp + off, total - off, 0);
+        size_t woff = 0;
+        while (woff < total) {
+            ssize_t w = send(fd, resp + woff, total - woff, 0);
             if (w <= 0) break;
-            off += (size_t)w;
+            woff += (size_t)w;
         }
     }
     close(fd);
