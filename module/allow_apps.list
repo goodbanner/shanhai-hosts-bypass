@@ -1,0 +1,3 @@
+# 每行一个包名；命中这些包的 App 的 getaddrinfo 会走 root companion 代查真实 DNS
+# 支持 ".suffix" 形式匹配任意以该后缀结尾的包名
+com.dshzrw.pop

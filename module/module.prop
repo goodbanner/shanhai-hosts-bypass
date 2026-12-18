@@ -1,0 +1,6 @@
+id=shanhai_hosts_bypass
+name=山海 hosts 放行绕过
+version=v1.0
+versionCode=1
+author=assistant
+description=按放行名单让指定 App 的 DNS 解析绕过山海 xiezhi 全局 hosts 污染（Zygisk + root companion 代查 DNS）。名单见 /data/adb/modules/shanhai_hosts_bypass/allow_apps.list
