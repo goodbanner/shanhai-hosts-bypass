@@ -1,3 +1,19 @@
 # 每行一个包名；命中这些包的 App 的 getaddrinfo 会走 root companion 代查真实 DNS
 # 支持 ".suffix" 形式匹配任意以该后缀结尾的包名
+# 名单与山海 /data/adb/shanhai/xiezhi/allow_apps.list 保持一致（16 项）
+com.quark.browser
+com.luna.music
+com.UCMobile
+info.muge.appshare
+com.ss.android.ugc.aweme
+com.ss.android.ugc.livelite
+com.ss.android.ugc.aweme.lite
+com.sankuai.meituan
+com.kwai.videoeditor
+com.smile.gifmaker
+com.kuaishou.nebula
+com.jzyd.coupon
+com.eg.android.AlipayGphone
+com.fanli.android.apps
+com.eltavine.duckdetector
 com.dshzrw.pop

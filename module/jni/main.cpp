@@ -34,6 +34,7 @@
 
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -388,13 +389,27 @@ public:
 
         int fd = api_->connectCompanion();
         if (fd < 0) { LOGE("connectCompanion failed"); return; }
-        if (!api_->exemptFd(fd)) { LOGE("exemptFd failed fd=%d", fd); close(fd); return; }
+        // connectCompanion() fd is already exempted by the framework in
+        // preAppSpecialize. Zygisk Next returns false here for an already
+        // exempted fd; treating that as fatal used to close the socket and
+        // skip the hook entirely (module effectively did nothing).
+        bool exempt = api_->exemptFd(fd);
+        LOGI("exemptFd=%d fd=%d", exempt ? 1 : 0, fd);
         g_companion_fd = fd;
-        LOGI("companion fd=%d", fd);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
         if (!allow_ || g_companion_fd < 0) return;
+        // Verify the companion fd survived specialization (fcntl also clears
+        // errno on success). If zygote did close it, fall back to the
+        // original getaddrinfo by disabling the hook path.
+        if (fcntl(g_companion_fd, F_GETFD) < 0) {
+            LOGE("companion fd=%d closed after specialize errno=%d",
+                 g_companion_fd, errno);
+            g_companion_fd = -1;
+            return;
+        }
+        LOGI("companion fd=%d alive after specialize", g_companion_fd);
         int rc = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
         if (rc != 0) { LOGE("shadowhook_init failed rc=%d errno=%d", rc, shadowhook_get_errno()); return; }
         g_hook_stub = shadowhook_hook_sym_name(
