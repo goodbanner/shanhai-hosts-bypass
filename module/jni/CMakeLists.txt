@@ -43,3 +43,6 @@ target_link_options(shbypass PRIVATE -Wl,-z,max-page-size=16384)
 # ---------------------------------------------------------------------------
 add_executable(dnsd dnsd.cpp)
 target_link_libraries(dnsd log)
+
+# Verification-only IPC client (not packaged into the flashable zip).
+add_executable(dnsclient dnsclient.cpp)
