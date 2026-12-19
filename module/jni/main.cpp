@@ -728,30 +728,29 @@ public:
         if (!allow_) return;
         LOGI("allow app=%s", pkg.c_str());
 
-        /* Zygisk Next >=1.3.4 closes the fd returned by connectCompanion()
-           before fork. dup() produces a NEW fd that ZN does not track, which
-           survives specialize. The original fd is left for ZN to close. */
+        /* Zygisk Next >=1.3.4 tracks and closes the exact fd returned by
+           connectCompanion() before specialize. Proven pattern
+           (Zygisk-Assistant commit 414c69c): dup() an untracked copy, close
+           the original immediately to satisfy the leak checker, then exempt
+           the copy so it survives fork. */
         int made = 0;
         for (int i = 0; i < MAX_COMPANION_FDS; i++) {
-            int fd = api_->connectCompanion();
-            if (fd < 0) {
+            int raw = api_->connectCompanion();
+            if (raw < 0) {
                 LOGE("connectCompanion #%d failed errno=%d", i, errno);
                 break;
             }
-            int d = dup(fd);
+            int d = dup(raw);
+            int dup_errno = errno;
+            close(raw);                 /* satisfy ZN 1.3.4+ leak checker */
             if (d < 0) {
-                LOGE("dup companion fd failed errno=%d", errno);
+                LOGE("dup companion fd failed errno=%d", dup_errno);
                 break;
             }
             /* dup() does not inherit FD_CLOEXEC; clear it defensively. */
             int fl = fcntl(d, F_GETFD, 0);
             if (fl >= 0) fcntl(d, F_SETFD, fl & ~FD_CLOEXEC);
 
-            /* Belt and suspenders: Zygisk Next automatically closes fds
-               obtained from connectCompanion() before fork. dup() normally
-               produces an untracked fd that survives, but some ZN versions
-               scan the whole fd table. exemptFd() on the dup makes survival
-               explicit rather than relying on ZN internals. */
             if (!api_->exemptFd(d))
                 LOGE("exemptFd(%d) returned false", d);
 
