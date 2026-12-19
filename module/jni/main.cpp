@@ -523,6 +523,7 @@ static int ipc_query(const char *host, uint32_t *out, int max) {
     memcpy(req + 4, host, hl + 1);
     int64_t deadline = now_ms() + 3500;
     if (write_all_deadline(fd, req, 4 + hl + 1, deadline) != 0) {
+        LOGE("IPC write failed host=%s fd=%d errno=%d", host, fd, errno);
         disable_companion_locked();
         return -1;
     }
@@ -531,6 +532,8 @@ static int ipc_query(const char *host, uint32_t *out, int max) {
         size_t got = 0;
         int r = read_exact_deadline(fd, hdr, sizeof(hdr), deadline, &got);
         if (r != 0) {
+            LOGE("IPC read failed host=%s fd=%d r=%d got=%zu errno=%d",
+                 host, fd, r, got, errno);
             if (r < 0 || got > 0) disable_companion_locked();
             return -1;
         }
@@ -684,25 +687,50 @@ public:
         LOGI("allow app=%s", pkg.c_str());
 
         int fd = api_->connectCompanion();
-        if (fd < 0) { LOGE("connectCompanion failed"); return; }
-        // connectCompanion() fd is already exempted by the framework in
-        // preAppSpecialize. Zygisk Next returns false for an already
-        // exempted fd; treating that as fatal used to close the socket and
-        // skip the hook entirely.
+        if (fd < 0) { LOGE("connectCompanion failed errno=%d", errno); return; }
         bool exempt = api_->exemptFd(fd);
-        LOGI("exemptFd=%d fd=%d", exempt ? 1 : 0, fd);
-        g_companion_fd.store(fd);
+        LOGI("connectCompanion fd=%d exemptFd=%d", fd, exempt ? 1 : 0);
+
+        /* Zygisk Next >=1.3.4 tracks the fd returned by connectCompanion()
+           and closes it before fork (the Wiki "FD leaking" page confirms
+           it), even when exemptFd() returns false. Whatever we do, `fd`
+           will be gone (or reused) in the child. dup() produces a NEW fd
+           that ZN does not track, which survives specialize. Verify it is
+           really a socket before trusting it: previously fd was reused as
+           an eventfd and fcntl(F_GETFD) still succeeded. */
+        int dup_fd = dup(fd);
+        if (dup_fd < 0) {
+            LOGE("dup companion fd failed errno=%d", errno);
+            return;
+        }
+        socklen_t sl = sizeof(int);
+        int socktype = 0;
+        if (getsockopt(dup_fd, SOL_SOCKET, SO_TYPE, &socktype, &sl) != 0 ||
+            (socktype != SOCK_STREAM && socktype != SOCK_DGRAM)) {
+            LOGE("dup fd=%d is not a socket (socktype=%d errno=%d)",
+                 dup_fd, socktype, errno);
+            close(dup_fd);
+            return;
+        }
+        LOGI("companion dup fd=%d socket type=%d", dup_fd, socktype);
+        g_companion_fd.store(dup_fd);
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
         int cfd = g_companion_fd.load();
         if (!allow_ || cfd < 0) return;
-        if (fcntl(cfd, F_GETFD) < 0) {
-            LOGE("companion fd=%d closed after specialize errno=%d", cfd, errno);
+        /* fcntl(F_GETFD) alone is not enough: a closed socket fd can be
+           reused by an eventfd and still pass. Check SO_TYPE again. */
+        socklen_t sl = sizeof(int);
+        int socktype = 0;
+        if (getsockopt(cfd, SOL_SOCKET, SO_TYPE, &socktype, &sl) != 0 ||
+            (socktype != SOCK_STREAM && socktype != SOCK_DGRAM)) {
+            LOGE("companion fd=%d not a socket after specialize (type=%d errno=%d)",
+                 cfd, socktype, errno);
             g_companion_fd.store(-1);
             return;
         }
-        LOGI("companion fd=%d alive after specialize", cfd);
+        LOGI("companion fd=%d alive after specialize socktype=%d", cfd, socktype);
         int rc = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
         if (rc != 0) {
             LOGE("shadowhook_init failed rc=%d errno=%d", rc, shadowhook_get_errno());
