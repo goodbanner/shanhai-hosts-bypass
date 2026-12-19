@@ -1,0 +1,7 @@
+# Local test binaries / generated copies (not part of the flashable module)
+tests/host_test
+tests/dns_live_test
+tests/dns_live_test_v6
+tests/build_main.cpp
+tests/build_main_v6.cpp
+tests/v6/

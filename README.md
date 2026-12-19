@@ -21,8 +21,8 @@
   build_ai() 返回给 App                        (root 权限，不受 eBPF 限制)
 ```
 
-- Zygisk module (`REGISTER_ZYGISK_MODULE`)：`preAppSpecialize` 读包名、命中放行名单后 `connectCompanion()` + `exemptFd()`；`postAppSpecialize` 用 shadowhook inline hook libc `getaddrinfo`。
-- Root companion (`REGISTER_ZYGISK_COMPANION`)：收 `hostname\0`，返回 `count + A 记录`。
+- Zygisk module (`REGISTER_ZYGISK_MODULE`)：`preAppSpecialize` 读包名、命中放行名单后建立 3 条 companion 连接池（`connectCompanion()` → `dup()` → `exemptFd()`，绕过 Zygisk Next 的自动关闭）；`postAppSpecialize` 用 shadowhook inline hook libc `android_getaddrinfofornetcontext()`——这是 `getaddrinfo()`、`android_getaddrinfofornet()` 和 Java `InetAddress` 的公共汇聚点。
+- Root companion (`REGISTER_ZYGISK_COMPANION`)：请求 = `u32 序号 + hostname\0`；返回固定 72 字节帧 = `u32 序号 + u32 记录数 + 16×IPv4`，App 侧按序号匹配，避免半帧/陈旧响应错位。
 - 绝不调用 `setOption(DLCLOSE_MODULE_LIBRARY)`（hook 代理在本 .so 内）。
 
 ## 安装
@@ -48,8 +48,9 @@ logcat -d -s SHBypass
 
 ```
 I/SHBypass: allow app=com.dshzrw.pop
-I/SHBypass: getaddrinfo hooked orig=0x...
-I/SHBypass: BYPASS host=doubleclick.net -> 173.194.203.113,173.194.203.101 (count=6)
+I/SHBypass: companion fd pool ready count=3 app=com.dshzrw.pop
+I/SHBypass: HOOK_READY android_getaddrinfofornetcontext orig=0x... fdalive=3
+I/SHBypass: BYPASS #1 host=doubleclick.net -> 173.194.203.113,173.194.203.101 (count=2)
 ```
 
 若 `BYPASS` 行返回的是真实公网 IP 而非 `0.0.0.0/127.0.0.1`，即生效。
@@ -66,5 +67,5 @@ ANDROID_NDK=/path/to/ndk ./module/build.sh
 
 - 仅 arm64-v8a；需要 Zygisk Next（zygisksu）。
 - 只处理 IPv4 A 记录；IPv6-only 的 `getaddrinfo` 请求回落到原实现。
-- companion 查询有超时（每 DNS 1s，App 侧读 3s），超时回落原实现（可能仍被污染），不会卡死 App。
+- companion 查询有超时（每 DNS 700ms，App 侧绝对 deadline 2500ms），任一条连接失败会退役并切换到池内下一条；全部失败才回落原实现（可能仍被污染），不会卡死 App。
 - hook 仅作用于放行名单包名的进程，其他 App 不受影响。

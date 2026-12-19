@@ -13,10 +13,15 @@ jobs:
       # handle (runner git is SHA-1). Fetch the source as a tarball instead.
       - name: Fetch source tarball
         run: |
-          curl -L --retry 3 -o /tmp/src.tar.gz \
-            https://codeload.github.com/goodbanner/shanhai-hosts-bypass/tar.gz/refs/heads/main
+          # Pin to the exact commit that triggered this run. Fetching the
+          # mutable main branch can build the wrong source if another push
+          # lands between this event and the download (race).
+          curl -fL --retry 3 -o /tmp/src.tar.gz \
+            "https://codeload.github.com/goodbanner/shanhai-hosts-bypass/tar.gz/${GITHUB_SHA}"
           tar xzf /tmp/src.tar.gz -C /tmp
-          cp -a /tmp/shanhai-hosts-bypass-main/. "$GITHUB_WORKSPACE/"
+          SRC_DIR=$(find /tmp -maxdepth 1 -type d -name 'shanhai-hosts-bypass-*' | head -n1)
+          test -n "$SRC_DIR" || { echo "source dir not found"; exit 1; }
+          cp -a "$SRC_DIR"/. "$GITHUB_WORKSPACE/"
           ls -la "$GITHUB_WORKSPACE"
 
       - name: Set up Java 17
