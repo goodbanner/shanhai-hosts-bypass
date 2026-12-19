@@ -5,3 +5,7 @@ tests/dns_live_test_v6
 tests/build_main.cpp
 tests/build_main_v6.cpp
 tests/v6/
+
+# Local flashable zip / CI artifact copies (not source)
+*.zip
+# Probe script is a diagnostic helper; keep it tracked but exclude its binaries
