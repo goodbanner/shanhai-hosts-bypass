@@ -199,7 +199,9 @@ static int parse_dns_response(const uint8_t *query, size_t qlen,
     if (!decode_name(buf, len, p, end, name, sizeof(name), &next)) return -1;
     p = next;
     if (p + 4 > end) return -1;
-    if (strcasecmp(name, host) != 0) return -1;
+    size_t hlen = strlen(host);
+    while (hlen > 0 && host[hlen - 1] == '.') hlen--;
+    if (strlen(name) != hlen || strncasecmp(name, host, hlen) != 0) return -1;
     uint16_t qtype = (uint16_t)((p[0] << 8) | p[1]);
     uint16_t qclass = (uint16_t)((p[2] << 8) | p[3]);
     if (qtype != 1 || qclass != 1) return -1;
@@ -452,8 +454,8 @@ static struct addrinfo *build_ai(const uint32_t *ips, int cnt,
     return head;
 }
 
-/* Read/write with an absolute deadline. read_exact returns 0 on success,
-   0 on timeout (with *got < len), -1 on error/EOF. */
+/* Read/write with an absolute deadline. read_exact_deadline returns 0 on
+   success, 1 on timeout (with *got < len), -1 on error/EOF. */
 static int wait_fd(int fd, short events, int64_t deadline) {
     for (;;) {
         int64_t rem = deadline - now_ms();
@@ -476,7 +478,8 @@ static int read_exact_deadline(int fd, void *buf, size_t len,
     *got = 0;
     while (off < len) {
         int w = wait_fd(fd, POLLIN, deadline);
-        if (w <= 0) return w;
+        if (w == 0) return 1;              /* timeout: *got tells how far */
+        if (w < 0) return -1;
         ssize_t r = recv(fd, (uint8_t *)buf + off, len - off, 0);
         if (r > 0) { off += (size_t)r; *got = off; continue; }
         if (r == 0) return -1;
@@ -546,7 +549,9 @@ static int ipc_query(const char *host, uint32_t *out, int max) {
             size_t bgot = 0;
             r = read_exact_deadline(fd, body, (size_t)rcnt * 4, deadline, &bgot);
             if (r != 0) {
-                if (r < 0 || bgot > 0) disable_companion_locked();
+                /* Header was consumed, so an unfinished body can never be
+                   skipped safely; drop the connection to resynchronise. */
+                disable_companion_locked();
                 return -1;
             }
         }
