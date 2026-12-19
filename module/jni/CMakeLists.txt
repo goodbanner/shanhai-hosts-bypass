@@ -37,3 +37,9 @@ target_include_directories(shbypass PRIVATE
   ${SHADOWHOOK_DIR}/include)
 target_link_libraries(shbypass shadowhook_src log)
 target_link_options(shbypass PRIVATE -Wl,-z,max-page-size=16384)
+
+# ---------------------------------------------------------------------------
+# Root DNS daemon (v12). Independent of Zygisk/shadowhook; runs in ksu domain.
+# ---------------------------------------------------------------------------
+add_executable(dnsd dnsd.cpp)
+target_link_libraries(dnsd log)

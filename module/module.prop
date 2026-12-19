@@ -1,6 +1,6 @@
 id=shanhai_hosts_bypass
 name=山海 hosts 放行绕过
-version=v1.4
-versionCode=5
+version=v1.5-v12
+versionCode=6
 author=assistant
-description=按放行名单让指定 App 的 DNS 解析绕过山海 xiezhi 全局 hosts 污染（Zygisk + root companion 代查 DNS；修复 SELinux getopt 误判导致 skip hook）。名单见 /data/adb/modules/shanhai_hosts_bypass/allow_apps.list
+description=按放行名单让指定 App 的 DNS 解析绕过山海 xiezhi 全局 hosts 污染（v12: Zygisk app 内 hook + 独立 ksu DNS daemon，app 主动连 abstract socket，SELinux 按 UID 放行，不影响其它 App）。名单见 /data/adb/modules/shanhai_hosts_bypass/allow_apps.list

@@ -14,8 +14,9 @@ cmake -S jni -B build \
   -DANDROID_PLATFORM=android-26 \
   -DCMAKE_BUILD_TYPE=Release
 
-cmake --build build --target shbypass -j"$(nproc)"
+cmake --build build --target shbypass dnsd -j"$(nproc)"
 
 mkdir -p zygisk
 cp build/libshbypass.so zygisk/arm64-v8a.so
-echo "OK: $SCRIPT_DIR/zygisk/arm64-v8a.so"
+cp build/dnsd dnsd
+echo "OK: $SCRIPT_DIR/zygisk/arm64-v8a.so + $SCRIPT_DIR/dnsd"

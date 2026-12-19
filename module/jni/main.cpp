@@ -1,29 +1,29 @@
 /*
- * shanhai-hosts-bypass — Zygisk module (v9)
+ * shanhai-hosts-bypass — Zygisk module (v12)
  *
  * Per-app DNS bypass for xiezhi's global /system/etc/hosts pollution.
  *
- * xiezhi bind-mounts a polluted /system/etc/hosts globally. netd resolves
- * every app's getaddrinfo() through /dev/socket/dnsproxyd, so unmounting
- * hosts inside an app's mount namespace does not help. Android's eBPF blocks
- * UDP 53 from untrusted_app uids, so the app process cannot query DNS itself.
- * This module hooks libc's android_getaddrinfofornetcontext() — the single
- * convergence point of getaddrinfo(), android_getaddrinfofornet() and Java
- * InetAddress — inside allow-listed apps, and asks a root companion to do a
- * raw UDP DNS query, returning the real A records.
+ * xiezhi bind-mounts a polluted /system/etc/hosts globally, and netd resolves
+ * every app's getaddrinfo() through /dev/socket/dnsproxyd, so unmounting hosts
+ * in an app's mount namespace does not help. Android's eBPF blocks UDP/TCP 53
+ * from untrusted_app uids, so the app cannot query DNS directly. This module
+ * hooks android_getaddrinfofornetcontext() — the convergence point of
+ * getaddrinfo(), android_getaddrinfofornet() and Java InetAddress — inside
+ * allow-listed apps, and asks a root DNS daemon (u:r:ksu:s0) for a raw UDP
+ * DNS query, returning the real A records.
  *
- * v9 fixes (v5-v8 engineering bugs):
- *  F1: a failed IPC used to permanently set fd=-1 (app processes cannot call
- *      connectCompanion() again) -> all later queries silently fell back to
- *      the polluted original resolver.  FIXED: a small pool of companion
- *      connections; a broken one is retired and the next one is used.
- *  H1: IPC held one global mutex for up to 3.5s (ANR risk). FIXED: per-fd
- *      mutexes and a short absolute deadline.
- *  H2/H3: dup() the companion fd to survive ZN's auto-close, clear CLOEXEC.
- *  H4: pass the caller's netcontext through unchanged to the original.
- *  H5: named services (http/https) are supported via getservbyname().
- *  IPC: fixed-length response frames + seq matching -> no partial-frame
- *      desynchronisation / stale-response corruption.
+ * v12 architecture (why it differs from v5–v11):
+ *  - The Zygisk companion fd was labelled u:r:zygote:s0 and untrusted_app has
+ *    NO read/write permission on zygote:unix_stream_socket → every IPC failed
+ *    (v11's fcntl fix only hid the getopt check, not the actual send/recv).
+ *  - v12 drops companion fds entirely. The hook creates its OWN AF_UNIX client
+ *    socket, lazily, INSIDE THE APP PROCESS (post-specialize, so it carries the
+ *    untrusted_app label), and connects to a root daemon's abstract-namespace
+ *    socket labelled ksu. The existing, enabled rule
+ *      allow untrusted_app_all ksu unix_stream_socket {connectto read write ...}
+ *    permits this — no new global sepolicy, no effect on other apps.
+ *  - The daemon uses SO_PEERCRED and only answers allow-listed UIDs; other apps
+ *    connecting get count=0 and no bypass.
  *
  * Build: GitHub Actions (NDK r26d, CMake). Never call
  *        setOption(DLCLOSE_MODULE_LIBRARY) — the hook proxy lives in this .so.
@@ -32,6 +32,7 @@
 
 #include "zygisk.hpp"
 #include "shadowhook/include/shadowhook.h"
+#include "ipc_protocol.h"
 
 #include <android/log.h>
 
@@ -51,6 +52,7 @@
 #include <netdb.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
@@ -61,7 +63,7 @@
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 /* ------------------------------------------------------------------ */
-/* Allow list                                                          */
+/* Allow list (app side; mirrors the daemon's UID check)               */
 /* ------------------------------------------------------------------ */
 static const char *ALLOW_LIST_PATH =
     "/data/adb/modules/shanhai_hosts_bypass/allow_apps.list";
@@ -70,8 +72,6 @@ static std::vector<std::string> load_allow_list() {
     std::vector<std::string> out;
     std::ifstream f(ALLOW_LIST_PATH);
     if (!f.is_open()) {
-        /* Fallback: built-in list so the module works even if the file is
-           missing. Edit allow_apps.list on the module to change this. */
         out.push_back("com.dshzrw.pop");
         return out;
     }
@@ -91,7 +91,6 @@ static bool is_allowed(const std::string &pkg) {
     static const std::vector<std::string> list = load_allow_list();
     for (const auto &p : list) {
         if (p == pkg) return true;
-        /* wildcard suffix: ".foo" matches any package ending in ".foo" */
         if (p.size() > 1 && p[0] == '.' &&
             pkg.size() >= p.size() &&
             pkg.compare(pkg.size() - p.size(), p.size(), p) == 0)
@@ -101,317 +100,12 @@ static bool is_allowed(const std::string &pkg) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Raw UDP DNS query (root companion only — never called in app)        */
+/* addrinfo construction / freeing                                     */
+/*                                                                     */
+/* bionic's freeaddrinfo() frees ai_canonname separately and the addrinfo
+ * object itself, but NOT ai_addr. One calloc holds addrinfo + sockaddr_in;
+ * ai_canonname is its own strdup. */
 /* ------------------------------------------------------------------ */
-static uint16_t dns_rand16() {
-    return (uint16_t)arc4random();
-}
-
-static int build_dns_query(const char *host, uint8_t *buf, size_t cap,
-                           size_t *len) {
-    if (!host || cap < 18) return -1;
-    uint8_t *p = buf;
-    uint8_t *end = buf + cap - 6;          /* room for QTYPE/QCLASS */
-    uint16_t id = dns_rand16();
-    *p++ = (uint8_t)(id >> 8);
-    *p++ = (uint8_t)(id & 0xff);
-    *p++ = 0x01; *p++ = 0x00;              /* RD=1 */
-    *p++ = 0x00; *p++ = 0x01;              /* QDCOUNT=1 */
-    *p++ = 0; *p++ = 0;                    /* ANCOUNT=0 */
-    *p++ = 0; *p++ = 0;                    /* NSCOUNT=0 */
-    *p++ = 0; *p++ = 0;                    /* ARCOUNT=0 */
-    const char *s = host;
-    while (*s) {
-        const char *dot = strchr(s, '.');
-        size_t l = dot ? (size_t)(dot - s) : strlen(s);
-        if (l == 0 || l > 63 || (size_t)(end - p) < l + 1) return -1;
-        *p++ = (uint8_t)l;
-        memcpy(p, s, l);
-        p += l;
-        s = dot ? dot + 1 : s + l;
-    }
-    *p++ = 0;                              /* root label */
-    *p++ = 0x00; *p++ = 0x01;              /* QTYPE=A */
-    *p++ = 0x00; *p++ = 0x01;              /* QCLASS=IN */
-    *len = (size_t)(p - buf);
-    return 0;
-}
-
-/* Decode a DNS name, following compression pointers. Returns false on a
-   malformed name. *next is the position right after the name in the
-   original byte stream (after the first pointer, if any). */
-static bool decode_name(const uint8_t *msg, size_t msglen,
-                        const uint8_t *p, const uint8_t *end,
-                        char *out, size_t outcap, const uint8_t **next) {
-    if (!p || p < msg || p >= end || outcap == 0) return false;
-    size_t outlen = 0;
-    const uint8_t *cur = p;
-    const uint8_t *after = nullptr;
-    int jumps = 0;
-    for (;;) {
-        if (cur < msg || cur >= end) return false;
-        uint8_t l = *cur;
-        if ((l & 0xc0) == 0xc0) {
-            if (cur + 1 >= end) return false;
-            if (!after) after = cur + 2;
-            size_t off = ((size_t)(l & 0x3f) << 8) | cur[1];
-            if (off >= msglen) return false;
-            cur = msg + off;
-            if (++jumps > 32) return false;
-            continue;
-        }
-        if (l & 0xc0) return false;        /* reserved label type */
-        cur++;
-        if (l == 0) break;
-        if (cur + l > end) return false;
-        if (outlen) {
-            if (outlen + 1 >= outcap) return false;
-            out[outlen++] = '.';
-        }
-        if (outlen + l >= outcap) return false;
-        for (size_t i = 0; i < l; i++) {
-            uint8_t c = cur[i];
-            if (c == 0 || c == '.') return false;
-            out[outlen++] = (char)c;
-        }
-        cur += l;
-    }
-    out[outlen] = '\0';
-    if (next) *next = after ? after : cur;
-    return true;
-}
-
-static bool valid_answer_ip(uint32_t net_ip) {
-    const uint8_t *b = (const uint8_t *)&net_ip;
-    if (b[0] == 0 || b[0] == 127 || b[0] >= 224) return false;
-    return true;
-}
-
-/* Parse a response to the exact query we sent. The transaction ID and
-   question must match, so stray/spoofed datagrams are ignored. A records
-   from the answer section are accepted (covers CNAME chains); the caller
-   verifies that at least one usable address remains. */
-static int parse_dns_response(const uint8_t *query, size_t qlen,
-                              const uint8_t *buf, size_t len,
-                              const char *host,
-                              std::vector<uint32_t> &ips) {
-    if (len < 12 || qlen < 12) return -1;
-    if (memcmp(buf, query, 2) != 0) return -1;      /* txid */
-    uint16_t flags = (uint16_t)((buf[2] << 8) | buf[3]);
-    if (!(flags & 0x8000)) return -1;               /* QR must be 1 */
-    if (flags & 0x0200) return -1;                  /* TC: truncated */
-    if ((flags & 0x000f) != 0) return -1;           /* rcode NOERROR */
-    uint16_t qd = (uint16_t)((buf[4] << 8) | buf[5]);
-    uint16_t an = (uint16_t)((buf[6] << 8) | buf[7]);
-    if (qd != 1 || an == 0 || an > 64) return -1;
-
-    const uint8_t *end = buf + len;
-    const uint8_t *p = buf + 12;
-    char name[256];
-    const uint8_t *next = nullptr;
-    if (!decode_name(buf, len, p, end, name, sizeof(name), &next)) return -1;
-    p = next;
-    if (p + 4 > end) return -1;
-    size_t hlen = strlen(host);
-    while (hlen > 0 && host[hlen - 1] == '.') hlen--;
-    if (strlen(name) != hlen || strncasecmp(name, host, hlen) != 0) return -1;
-    uint16_t qtype = (uint16_t)((p[0] << 8) | p[1]);
-    uint16_t qclass = (uint16_t)((p[2] << 8) | p[3]);
-    if (qtype != 1 || qclass != 1) return -1;
-    p += 4;
-
-    for (int i = 0; i < an; i++) {
-        if (!decode_name(buf, len, p, end, name, sizeof(name), &next)) return -1;
-        p = next;
-        if (p + 10 > end) return -1;
-        uint16_t type = (uint16_t)((p[0] << 8) | p[1]);
-        uint16_t cls = (uint16_t)((p[2] << 8) | p[3]);
-        uint16_t rdlen = (uint16_t)((p[8] << 8) | p[9]);
-        p += 10;
-        if (p + rdlen > end) return -1;
-        if (type == 1 && cls == 1 && rdlen == 4) {
-            uint32_t ip;
-            memcpy(&ip, p, 4);             /* network byte order */
-            if (valid_answer_ip(ip)) ips.push_back(ip);
-        }
-        p += rdlen;
-    }
-    return ips.empty() ? -1 : 0;
-}
-
-/* DNS servers tried in order (root companion has network access).
-   Shorter per-server timeout keeps the app-facing IPC latency bounded. */
-static const char *DNS_SERVERS[] = {
-    "223.5.5.5", "114.114.114.114", "8.8.8.8"
-};
-static const int64_t DNS_SERVER_TIMEOUT_MS = 700;
-
-static int64_t now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(
-        steady_clock::now().time_since_epoch()).count();
-}
-
-static int query_udp_dns(const char *host, uint32_t *out, int max) {
-    uint8_t query[512], resp[4096];
-    size_t qlen = 0;
-    if (build_dns_query(host, query, sizeof(query), &qlen) != 0) return -1;
-
-    for (const char *dns : DNS_SERVERS) {
-        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) continue;
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(53);
-        if (inet_pton(AF_INET, dns, &addr.sin_addr) != 1) { close(fd); continue; }
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-            close(fd);
-            continue;
-        }
-        int64_t deadline = now_ms() + DNS_SERVER_TIMEOUT_MS;
-        if (send(fd, query, qlen, MSG_NOSIGNAL) != (ssize_t)qlen) {
-            close(fd);
-            continue;
-        }
-        for (;;) {
-            int64_t rem = deadline - now_ms();
-            if (rem <= 0) break;
-            struct pollfd pfd;
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            pfd.revents = 0;
-            int pr = poll(&pfd, 1, (int)rem);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (pr == 0) break;
-            ssize_t n = recv(fd, resp, sizeof(resp), 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            std::vector<uint32_t> ips;
-            if (parse_dns_response(query, qlen, resp, (size_t)n, host, ips) == 0) {
-                int c = 0;
-                for (uint32_t ip : ips) {
-                    if (c >= max) break;
-                    out[c++] = ip;
-                }
-                close(fd);
-                return c;
-            }
-            /* wrong txid/question or unusable answer: keep waiting until
-               the deadline for the real reply */
-        }
-        close(fd);
-    }
-    return -1;
-}
-
-/* ------------------------------------------------------------------ */
-/* Root companion IPC                                                   */
-/* request  = u32 BE seq + hostname NUL                                 */
-/* response = FIXED 8 + 16*4 bytes: u32 BE seq + u32 BE count +         */
-/*            16 * 4-byte IPv4 (network order, unused entries zero).    */
-/* Fixed-length frames + seq matching make partial/stale frames safe.   */
-/* ------------------------------------------------------------------ */
-static constexpr size_t MAX_IPS_PER_QUERY = 16;
-static constexpr size_t RESP_FRAME_LEN = 8 + MAX_IPS_PER_QUERY * 4;
-
-static bool read_exact_blocking(int fd, void *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t r = read(fd, (uint8_t *)buf + off, len - off);
-        if (r > 0) { off += (size_t)r; continue; }
-        if (r == 0) return false;
-        if (errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-static bool write_all_blocking(int fd, const void *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = send(fd, (const uint8_t *)buf + off, len - off, MSG_NOSIGNAL);
-        if (w > 0) { off += (size_t)w; continue; }
-        if (w < 0 && errno == EINTR) continue;
-        return false;
-    }
-    return true;
-}
-
-static void companion_handler(int fd) {
-    LOGI("companion handler started fd=%d", fd);
-    for (;;) {
-        uint8_t hdr[4];
-        if (!read_exact_blocking(fd, hdr, sizeof(hdr))) break;
-        uint32_t seq_be;
-        memcpy(&seq_be, hdr, 4);
-        char host[256];
-        size_t off = 0;
-        bool complete = false;
-        while (off < sizeof(host) - 1) {
-            ssize_t n = read(fd, host + off, 1);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) break;
-            if (host[off] == '\0') { complete = true; break; }
-            off++;
-        }
-        if (!complete) break;
-        host[off] = '\0';
-        uint32_t ips[MAX_IPS_PER_QUERY];
-        int cnt = (off > 0) ? query_udp_dns(host, ips, (int)MAX_IPS_PER_QUERY) : -1;
-        uint8_t resp[RESP_FRAME_LEN];
-        memset(resp, 0, sizeof(resp));
-        memcpy(resp, &seq_be, 4);                       /* echo seq (BE) */
-        uint32_t be_cnt = htonl(cnt > 0 ? (uint32_t)cnt : 0u);
-        memcpy(resp + 4, &be_cnt, 4);
-        if (cnt > 0) memcpy(resp + 8, ips, (size_t)cnt * 4);
-        if (!write_all_blocking(fd, resp, sizeof(resp))) break;
-    }
-    close(fd);
-}
-REGISTER_ZYGISK_COMPANION(companion_handler)
-
-/* ------------------------------------------------------------------ */
-/* DNS hook (runs inside allow-listed app)                              */
-/*                                                                      */
-/* getaddrinfo(), android_getaddrinfofornet() and Java InetAddress all  */
-/* funnel through android_getaddrinfofornetcontext(). ABI confirmed by  */
-/* disassembling libc.so: res is the FIFTH argument (x4).                */
-/* ------------------------------------------------------------------ */
-using getaddrc_t = int (*)(const char *, const char *,
-                           const struct addrinfo *, const void *,
-                           struct addrinfo **);
-static getaddrc_t orig_gai = nullptr;
-static void *g_hook_stub = nullptr;
-
-/* Pool of companion connections. Only fds [0, g_fd_count) are valid. */
-static constexpr int MAX_COMPANION_FDS = 3;
-static std::atomic<int> g_companion_fds[MAX_COMPANION_FDS];
-static std::mutex g_fd_mutex[MAX_COMPANION_FDS];
-static std::atomic<int> g_fd_count{0};
-static std::atomic<uint32_t> g_ipc_seq{1};
-static std::atomic<uint64_t> g_hook_hits{0};
-static std::atomic<uint64_t> g_bypass_ok{0};
-static std::atomic<uint64_t> g_ipc_fail{0};
-static thread_local bool t_in_hook = false;
-
-static void retire_fd(int idx) {
-    int fd = g_companion_fds[idx].exchange(-1);
-    if (fd >= 0) {
-        LOGE("retire companion fd slot=%d fd=%d", idx, fd);
-        close(fd);
-    }
-}
-
-/* bionic's freeaddrinfo() frees ai_canonname separately and frees the
-   addrinfo object itself, but does NOT free ai_addr separately. Our
-   addrinfo and its sockaddr_in are therefore one allocation, while
-   ai_canonname is its own allocation. */
 static void free_ai(struct addrinfo *ai) {
     while (ai) {
         struct addrinfo *next = ai->ai_next;
@@ -446,7 +140,7 @@ static struct addrinfo *build_ai(const uint32_t *ips, int cnt,
             port = (int)v;
         } else {
             struct servent *se = getservbyname(service, "tcp");
-            if (!se) return nullptr;            /* let caller fall back */
+            if (!se) return nullptr;
             port = ntohs((uint16_t)se->s_port);
         }
     }
@@ -492,40 +186,77 @@ static struct addrinfo *build_ai(const uint32_t *ips, int cnt,
     return head;
 }
 
-/* Read/write with an absolute deadline. read_exact_deadline returns 0 on
-   success, 1 on timeout (with *got < len), -1 on error/EOF. */
+/* ------------------------------------------------------------------ */
+/* Client connection to the root daemon                                 */
+/*                                                                     */
+/* Created LAZILY inside the app process (after fork/specialize), so the
+ * socket carries the untrusted_app label and its connect() to the ksu
+ * daemon is permitted by the existing app->ksu sepolicy rule. We never
+ * inherit a zygote-labelled fd. If the daemon is absent, we retry on the
+ * next hook hit instead of permanently poisoning the connection.        */
+/* ------------------------------------------------------------------ */
+static std::atomic<int> g_dns_fd{-1};
+static std::mutex g_dns_mutex;              /* guards lazy fd creation/close */
+static std::recursive_mutex g_ipc_mutex;    /* serialises the whole req/resp txn on the shared fd; recursive so a libc/log re-entry from inside a txn cannot self-deadlock */
+static std::atomic<uint64_t> g_conn_fail{0};
+static std::atomic<uint64_t> g_hook_hits{0};
+static std::atomic<uint64_t> g_bypass_ok{0};
+static std::atomic<uint64_t> g_ipc_fail{0};
+static thread_local bool t_in_hook = false;
+
+static int64_t now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static int connect_daemon() {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { LOGE("client socket errno=%d", errno); return -1; }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, shbypass::SOCKET_NAME, sizeof(shbypass::SOCKET_NAME));
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                 1 + sizeof(shbypass::SOCKET_NAME));
+    if (connect(fd, (struct sockaddr *)&addr, alen) < 0) {
+        LOGE("connect daemon errno=%d (daemon not running?)", errno);
+        close(fd);
+        g_conn_fail.fetch_add(1);
+        return -1;
+    }
+    LOGI("connected to dns daemon fd=%d", fd);
+    return fd;
+}
+
+static int get_dns_fd() {
+    int fd = g_dns_fd.load();
+    if (fd >= 0) return fd;
+    std::lock_guard<std::mutex> lock(g_dns_mutex);
+    fd = g_dns_fd.load();
+    if (fd >= 0) return fd;
+    fd = connect_daemon();
+    g_dns_fd.store(fd);
+    return fd;
+}
+
+static void close_dns_fd() {
+    int fd = g_dns_fd.exchange(-1);
+    if (fd >= 0) close(fd);
+}
+
 static int wait_fd(int fd, short events, int64_t deadline) {
     for (;;) {
         int64_t rem = deadline - now_ms();
         if (rem <= 0) return 0;
         struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = events;
-        pfd.revents = 0;
+        pfd.fd = fd; pfd.events = events; pfd.revents = 0;
         int r = poll(&pfd, 1, (int)rem);
         if (r > 0) return 1;
         if (r == 0) return 0;
         if (errno == EINTR) continue;
         return -1;
     }
-}
-
-static int read_exact_deadline(int fd, void *buf, size_t len,
-                               int64_t deadline, size_t *got) {
-    size_t off = 0;
-    *got = 0;
-    while (off < len) {
-        int w = wait_fd(fd, POLLIN, deadline);
-        if (w == 0) return 1;              /* timeout: *got tells how far */
-        if (w < 0) return -1;
-        ssize_t r = recv(fd, (uint8_t *)buf + off, len - off, 0);
-        if (r > 0) { off += (size_t)r; *got = off; continue; }
-        if (r == 0) return -1;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-        return -1;
-    }
-    return 0;
 }
 
 static int write_all_deadline(int fd, const void *buf, size_t len,
@@ -543,41 +274,55 @@ static int write_all_deadline(int fd, const void *buf, size_t len,
     return 0;
 }
 
-/* Bounded total so a hanging companion cannot stall an app thread.
-   DNS_SERVER_TIMEOUT_MS * 3 servers = 2100ms, plus IPC slack. */
-static const int64_t IPC_TIMEOUT_MS = 2500;
+static int read_exact_deadline(int fd, void *buf, size_t len,
+                               int64_t deadline, size_t *got) {
+    size_t off = 0;
+    *got = 0;
+    while (off < len) {
+        int w = wait_fd(fd, POLLIN, deadline);
+        if (w == 0) return 1;
+        if (w < 0) return -1;
+        ssize_t r = recv(fd, (uint8_t *)buf + off, len - off, 0);
+        if (r > 0) { off += (size_t)r; *got = off; continue; }
+        if (r == 0) return -1;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+        return -1;
+    }
+    return 0;
+}
 
 static int ipc_query(const char *host, uint32_t *out, int max) {
     size_t hl = strlen(host);
     if (hl == 0 || hl >= 256) return -1;
-    int nfd = g_fd_count.load();
-    for (int idx = 0; idx < nfd; idx++) {
-        std::lock_guard<std::mutex> lock(g_fd_mutex[idx]);
-        int fd = g_companion_fds[idx].load();
-        if (fd < 0) continue;
 
-        uint32_t seq = g_ipc_seq.fetch_add(1);
+    std::lock_guard<std::recursive_mutex> txn(g_ipc_mutex);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = get_dns_fd();
+        if (fd < 0) return -1;
+
+        uint32_t seq = (uint32_t)now_ms();
         uint8_t req[4 + 256];
         uint32_t be_seq = htonl(seq);
         memcpy(req, &be_seq, 4);
         memcpy(req + 4, host, hl + 1);
 
-        int64_t deadline = now_ms() + IPC_TIMEOUT_MS;
+        int64_t deadline = now_ms() + shbypass::IPC_TIMEOUT_MS;
         if (write_all_deadline(fd, req, 4 + hl + 1, deadline) != 0) {
             LOGE("IPC write failed host=%s fd=%d errno=%d", host, fd, errno);
-            retire_fd(idx);
+            close_dns_fd();
             continue;
         }
         for (;;) {
-            uint8_t resp[RESP_FRAME_LEN];
+            uint8_t resp[shbypass::RESP_FRAME_LEN];
             size_t got = 0;
             int r = read_exact_deadline(fd, resp, sizeof(resp), deadline, &got);
             if (r != 0) {
                 LOGE("IPC read failed host=%s fd=%d r=%d got=%zu errno=%d",
                      host, fd, r, got, errno);
-                /* EOF or a partial frame desynchronises the stream; retire
-                   this one connection. A pure timeout (got==0) keeps it. */
-                if (r < 0 || got > 0) retire_fd(idx);
+                /* EOF/partial frame desynchronises the stream -> reconnect.
+                   A pure timeout (got==0) keeps the connection. */
+                if (r < 0 || got > 0) close_dns_fd();
                 break;
             }
             uint32_t rseq_be, rcnt_be;
@@ -585,12 +330,11 @@ static int ipc_query(const char *host, uint32_t *out, int max) {
             memcpy(&rcnt_be, resp + 4, 4);
             uint32_t rseq = ntohl(rseq_be);
             uint32_t rcnt = ntohl(rcnt_be);
-            if (rcnt > MAX_IPS_PER_QUERY) {
-                retire_fd(idx);
+            if (rcnt > shbypass::MAX_IPS_PER_QUERY) {
+                close_dns_fd();
                 break;
             }
             if (rseq != seq) continue;         /* stale frame: skip */
-            g_ipc_fail.fetch_add(1);
             if (rcnt == 0) return -1;          /* valid reply, no A record */
             int c = (rcnt > (uint32_t)max) ? max : (int)rcnt;
             memcpy(out, resp + 8, (size_t)c * 4);
@@ -601,8 +345,19 @@ static int ipc_query(const char *host, uint32_t *out, int max) {
     return -1;
 }
 
-/* Call through to the original resolver, passing the caller's netcontext
-   unchanged (H4). */
+/* ------------------------------------------------------------------ */
+/* DNS hook (runs inside allow-listed app)                              */
+/*                                                                     */
+/* getaddrinfo(), android_getaddrinfofornet() and Java InetAddress all  */
+/* funnel through android_getaddrinfofornetcontext(). ABI confirmed by  */
+/* disassembling libc.so: res is the FIFTH argument (x4).               */
+/* ------------------------------------------------------------------ */
+using getaddrc_t = int (*)(const char *, const char *,
+                           const struct addrinfo *, const void *,
+                           struct addrinfo **);
+static getaddrc_t orig_gai = nullptr;
+static void *g_hook_stub = nullptr;
+
 static int call_orig(const char *node, const char *service,
                      const struct addrinfo *hints, const void *netctx,
                      struct addrinfo **res) {
@@ -636,7 +391,6 @@ static bool skip_for_bypass(const char *node, const char *service,
         char *endp = nullptr;
         long v = strtol(service, &endp, 10);
         if (!endp || *endp != '\0' || v < 0 || v > 65535) {
-            /* named service: only bypass if resolvable */
             if (!getservbyname(service, "tcp")) return true;
         }
     }
@@ -644,7 +398,6 @@ static bool skip_for_bypass(const char *node, const char *service,
     if (nl >= 256 || nl == 0) return true;
     if (strcasecmp(node, "localhost") == 0) return true;
     if (nl >= 6 && strcasecmp(node + nl - 6, ".local") == 0) return true;
-    /* single-label names may be resolved via local/hosts machinery */
     if (strchr(node, '.') == nullptr) return true;
     return false;
 }
@@ -663,11 +416,9 @@ static int my_getaddrinfo_fc(const char *node, const char *service,
     if (t_in_hook) return orig_gai(node, service, hints, netctx, res);
     if (skip_for_bypass(node, service, hints))
         return call_orig(node, service, hints, netctx, res);
-    if (g_fd_count.load() <= 0)
-        return call_orig(node, service, hints, netctx, res);
 
-    uint32_t ips[MAX_IPS_PER_QUERY];
-    int cnt = ipc_query(node, ips, (int)MAX_IPS_PER_QUERY);
+    uint32_t ips[shbypass::MAX_IPS_PER_QUERY];
+    int cnt = ipc_query(node, ips, (int)shbypass::MAX_IPS_PER_QUERY);
     if (cnt <= 0)
         return call_orig(node, service, hints, netctx, res);
 
@@ -705,8 +456,6 @@ public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         api_ = api;
         env_ = env;
-        for (int i = 0; i < MAX_COMPANION_FDS; i++)
-            g_companion_fds[i].store(-1);
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
@@ -725,81 +474,14 @@ public:
             if (nn) { pkg = nn; env_->ReleaseStringUTFChars(args->nice_name, nn); }
         }
         allow_ = is_allowed(pkg);
-        if (!allow_) return;
-        LOGI("allow app=%s", pkg.c_str());
-
-        /* Zygisk Next >=1.3.4 tracks and closes the exact fd returned by
-           connectCompanion() before specialize. Proven pattern
-           (Zygisk-Assistant commit 414c69c): dup() an untracked copy, close
-           the original immediately to satisfy the leak checker, then exempt
-           the copy so it survives fork. */
-        int made = 0;
-        for (int i = 0; i < MAX_COMPANION_FDS; i++) {
-            int raw = api_->connectCompanion();
-            if (raw < 0) {
-                LOGE("connectCompanion #%d failed errno=%d", i, errno);
-                break;
-            }
-            int d = dup(raw);
-            int dup_errno = errno;
-            close(raw);                 /* satisfy ZN 1.3.4+ leak checker */
-            if (d < 0) {
-                LOGE("dup companion fd failed errno=%d", dup_errno);
-                break;
-            }
-            /* dup() does not inherit FD_CLOEXEC; clear it defensively. */
-            int fl = fcntl(d, F_GETFD, 0);
-            if (fl >= 0) fcntl(d, F_SETFD, fl & ~FD_CLOEXEC);
-
-            if (!api_->exemptFd(d))
-                LOGE("exemptFd(%d) returned false", d);
-
-            socklen_t sl = sizeof(int);
-            int socktype = 0;
-            if (getsockopt(d, SOL_SOCKET, SO_TYPE, &socktype, &sl) != 0 ||
-                (socktype != SOCK_STREAM && socktype != SOCK_DGRAM)) {
-                LOGE("dup fd=%d not a socket (type=%d errno=%d)", d, socktype, errno);
-                close(d);
-                break;
-            }
-            g_companion_fds[i].store(d);
-            made++;
-        }
-        g_fd_count.store(made);
-        LOGI("companion fd pool ready count=%d app=%s", made, pkg.c_str());
+        if (allow_) LOGI("allow app=%s (will hook in app process)", pkg.c_str());
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        if (!allow_ || g_fd_count.load() <= 0) {
-            LOGE("skip hook: allow=%d fdcount=%d", allow_ ? 1 : 0,
-                 g_fd_count.load());
-            return;
-        }
-        /* Verify at least one pooled fd is still open after fork.
-           NOTE: do NOT use getsockopt(SO_TYPE) here. The inherited companion
-           socket is labelled u:r:zygote:s0, and untrusted_app is denied
-           { getopt } by SELinux (avc permissive=0), so getsockopt() returns
-           EACCES even when the fd is a perfectly live companion socket.
-           fcntl(F_GETFD) only tests whether the descriptor is open and is not
-           subject to that per-socket permission. */
-        int alive = 0;
-        for (int i = 0; i < g_fd_count.load(); i++) {
-            int fd = g_companion_fds[i].load();
-            if (fd < 0) continue;
-            if (fcntl(fd, F_GETFD) < 0) {
-                LOGE("companion fd slot=%d fd=%d closed after specialize errno=%d",
-                     i, fd, errno);
-                g_companion_fds[i].store(-1);
-            } else {
-                alive++;
-            }
-        }
-        if (alive <= 0) {
-            LOGE("no live companion fd after specialize, skip hook");
-            return;
-        }
-        LOGI("companion fd alive count=%d after specialize", alive);
-
+        if (!allow_) return;
+        /* NOTE: no companion fd, no fd-alive check. The client socket is
+           created lazily in the app process (correct SELinux label) on the
+           first DNS hook hit — see get_dns_fd(). */
         int rc = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
         if (rc != 0) {
             LOGE("shadowhook_init failed rc=%d errno=%d", rc, shadowhook_get_errno());
@@ -809,8 +491,8 @@ public:
             "libc.so", "android_getaddrinfofornetcontext",
             (void *)my_getaddrinfo_fc, (void **)&orig_gai);
         if (g_hook_stub && orig_gai) {
-            LOGI("HOOK_READY android_getaddrinfofornetcontext orig=%p fdalive=%d",
-                 (void *)orig_gai, alive);
+            LOGI("HOOK_READY android_getaddrinfofornetcontext orig=%p",
+                 (void *)orig_gai);
         } else {
             LOGE("hook fornetcontext failed errno=%d: %s",
                  shadowhook_get_errno(), shadowhook_to_errmsg(shadowhook_get_errno()));
