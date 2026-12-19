@@ -87,7 +87,17 @@ int shadowhook_init(shadowhook_mode_t default_mode, bool debuggable) {
       sh_island_init();
       sh_enter_init();
       sh_switch_init();
-      if (__predict_false(0 != sh_linker_init())) GOTO_END(SHADOWHOOK_ERRNO_INIT_LINKER);
+      // [shanhai-hosts-bypass patch] On Android 15+/API 35+, the platform
+      // linker64 changed its internal symbols and sh_linker_init() can fail
+      // (rc=12 SHADOWHOOK_ERRNO_INIT_LINKER).  That init only installs the
+      // dlopen/dlinit monitor used to re-hook libraries loaded *after* init.
+      // We only hook libc.so's always-resident getaddrinfo(), so that monitor
+      // is not required.  Treat linker-init failure as non-fatal instead of
+      // aborting the whole hook (which used to leave the module a no-op).
+      if (__predict_false(0 != sh_linker_init())) {
+        SH_LOG_WARN("linker init failed (API-change?), continuing: only "
+                    "static libc symbols are hooked by this module");
+      }
       if (__predict_false(0 != sh_task_init())) GOTO_END(SHADOWHOOK_ERRNO_INIT_TASK);
 
 #undef GOTO_END
