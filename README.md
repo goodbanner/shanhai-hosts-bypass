@@ -36,6 +36,12 @@
 
 `/data/adb/modules/shanhai_hosts_bypass/allow_apps.list`，每行一个包名，`#` 开头为注释，支持 `.suffix` 后缀匹配。默认已含 `com.dshzrw.pop`。修改后**重启对应 App**（或重启手机）生效。
 
+### 自动跟随山海放行名单（v12a 起）
+
+DNS daemon `dnsd` 用 inotify 监听 `/data/adb/shanhai/xiezhi` 目录：山海里增删放行 App 后，模块名单会自动同步并热重载（无需重启手机）。机制是事件触发、与 socket 共用同一个阻塞 `poll(-1)`，空闲时零 CPU、无唤醒锁，**不新增进程、不轮询、无额外耗电**。同步后仍需重启目标 App 才能按新名单接管 hook。
+
+手动兜底：KernelSU 模块页面点本模块的「动作」按钮执行 `action.sh`，可立即同步一次。inotify 不可用时自动回退到该手动方式。
+
 ## 验证
 
 见 `verify.sh`。核心判据是 logcat：
