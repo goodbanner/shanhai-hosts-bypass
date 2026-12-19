@@ -775,17 +775,20 @@ public:
                  g_fd_count.load());
             return;
         }
-        /* Verify at least one pooled fd is still a live socket after fork. */
+        /* Verify at least one pooled fd is still open after fork.
+           NOTE: do NOT use getsockopt(SO_TYPE) here. The inherited companion
+           socket is labelled u:r:zygote:s0, and untrusted_app is denied
+           { getopt } by SELinux (avc permissive=0), so getsockopt() returns
+           EACCES even when the fd is a perfectly live companion socket.
+           fcntl(F_GETFD) only tests whether the descriptor is open and is not
+           subject to that per-socket permission. */
         int alive = 0;
         for (int i = 0; i < g_fd_count.load(); i++) {
             int fd = g_companion_fds[i].load();
             if (fd < 0) continue;
-            socklen_t sl = sizeof(int);
-            int socktype = 0;
-            if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socktype, &sl) != 0 ||
-                (socktype != SOCK_STREAM && socktype != SOCK_DGRAM)) {
-                LOGE("companion fd slot=%d fd=%d not a socket after specialize "
-                     "(type=%d errno=%d)", i, fd, socktype, errno);
+            if (fcntl(fd, F_GETFD) < 0) {
+                LOGE("companion fd slot=%d fd=%d closed after specialize errno=%d",
+                     i, fd, errno);
                 g_companion_fds[i].store(-1);
             } else {
                 alive++;
