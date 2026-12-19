@@ -104,7 +104,9 @@ static int build_dns_query(const char *host, uint8_t *buf, size_t cap,
     *p++ = (uint8_t)(id & 0xff);
     *p++ = 0x01; *p++ = 0x00;              /* RD=1 */
     *p++ = 0x00; *p++ = 0x01;              /* QDCOUNT=1 */
-    *p++ = 0; *p++ = 0; *p++ = 0; *p++ = 0;/* AN/NS/AR = 0 */
+    *p++ = 0; *p++ = 0;                    /* ANCOUNT=0 */
+    *p++ = 0; *p++ = 0;                    /* NSCOUNT=0 */
+    *p++ = 0; *p++ = 0;                    /* ARCOUNT=0 */
     const char *s = host;
     while (*s) {
         const char *dot = strchr(s, '.');
