@@ -149,7 +149,7 @@ ANDROID_NDK=/path/to/ndk ./module/build.sh
 - 依赖设备已有的 `allow untrusted_app_all ksu unix_stream_socket` sepolicy 规则；没有该规则的设备上 hook 会连不上 daemon，自动回落原 resolver（不会卡死 App）。
 - DNS 查询失败时回落原实现，不保证一定拿到真实 IP，但不会导致 App 崩溃或 ANR（App 侧绝对超时 2500ms）。
 - hook 仅作用于放行名单包名的进程，其他 App **不受影响**。
-- 绝不调用 `setOption(DLCLOSE_MODULE_LIBRARY)`——hook 代理代码在本 `.so` 内。
+- 放行 App 保留模块 `.so`（hook 代理代码在本 `.so` 内）；非放行 App 与 system_server 在 `postAppSpecialize` 调用 `setOption(DLCLOSE_MODULE_LIBRARY)`，让框架在 specialize 后把模块库从进程卸载，避免 /proc/<pid>/maps 里残留匿名可执行映射（Hunter 会把它报成 suspicious execution procedure）。
 
 ---
 
@@ -162,5 +162,6 @@ ANDROID_NDK=/path/to/ndk ./module/build.sh
 | v10–v11 | 修 companion fd 生命周期/SELinux 校验 | 仍失败：companion fd 标签 `zygote:s0`，`untrusted_app` 无权限读写 |
 | v12 | 彻底改为 App 内自建 socket + 独立 root daemon + SO_PEERCRED UID 放行 | **重启验收通过**：放行 App 广告域名全部真实 IP，其它 App 不受影响 |
 | v12a | 加 inotify 自动同步山海放行名单（零轮询零额外耗电） | 端到端验证通过（增删名单 2 秒内自动同步），无需重启手机 |
+| v12b | 非放行 App 调 `setOption(DLCLOSE_MODULE_LIBRARY)` 卸载模块库，Hunter 不再看到本模块映射 | 待设备验证（预期 Hunter 进程中仅剩 Zygisk Next 的 `libzygisk.so`） |
 
 历史根因分析见 [`通盘检讨报告.md`](通盘检讨报告.md)。

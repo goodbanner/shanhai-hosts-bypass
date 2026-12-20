@@ -25,8 +25,15 @@
  *  - The daemon uses SO_PEERCRED and only answers allow-listed UIDs; other apps
  *    connecting get count=0 and no bypass.
  *
- * Build: GitHub Actions (NDK r26d, CMake). Never call
- *        setOption(DLCLOSE_MODULE_LIBRARY) — the hook proxy lives in this .so.
+ * Build: GitHub Actions (NDK r26d, CMake).
+ *
+ * Library lifetime: the module .so is mapped into zygote and inherited by every
+ * app process. For allow-listed apps the hook proxy lives in this .so, so it
+ * must stay loaded. For every other app (and system_server) we request
+ * setOption(DLCLOSE_MODULE_LIBRARY) in postAppSpecialize so the framework
+ * unmaps it after specialization — otherwise the module's anonymous r-xp
+ * mapping stays visible in /proc/<pid>/maps of unrelated apps (Hunter flags
+ * this as "suspicious execution procedure").
  */
 #include <sys/types.h>   /* dev_t / ino_t required by zygisk.hpp */
 
@@ -478,7 +485,13 @@ public:
     }
 
     void postAppSpecialize(const zygisk::AppSpecializeArgs *) override {
-        if (!allow_) return;
+        if (!allow_) {
+            /* Not in the allow list: nothing was hooked and the hook proxy is
+               not needed here, so tell the framework to unmap this module
+               library from the just-specialized process. */
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         /* NOTE: no companion fd, no fd-alive check. The client socket is
            created lazily in the app process (correct SELinux label) on the
            first DNS hook hit — see get_dns_fd(). */
@@ -497,7 +510,8 @@ public:
             LOGE("hook fornetcontext failed errno=%d: %s",
                  shadowhook_get_errno(), shadowhook_to_errmsg(shadowhook_get_errno()));
         }
-        /* IMPORTANT: do NOT call setOption(DLCLOSE_MODULE_LIBRARY) */
+        /* Do NOT call setOption(DLCLOSE_MODULE_LIBRARY) here: allow-listed
+           apps keep the hook proxy (my_getaddrinfo_fc) in this library. */
     }
 
 private:
