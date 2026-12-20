@@ -2,7 +2,7 @@
 
 让山海 `xiezhi` 放行名单里的 App 真正绕过 hosts 广告污染的 KernelSU/Zygisk 模块。
 
-**当前版本：v1.6-v12a（versionCode 7）**。放行名单默认包含 `com.dshzrw.pop`。
+**当前版本：v1.6-v12b（versionCode 8）**。放行名单默认包含 `com.dshzrw.pop`。
 
 ---
 
@@ -162,6 +162,6 @@ ANDROID_NDK=/path/to/ndk ./module/build.sh
 | v10–v11 | 修 companion fd 生命周期/SELinux 校验 | 仍失败：companion fd 标签 `zygote:s0`，`untrusted_app` 无权限读写 |
 | v12 | 彻底改为 App 内自建 socket + 独立 root daemon + SO_PEERCRED UID 放行 | **重启验收通过**：放行 App 广告域名全部真实 IP，其它 App 不受影响 |
 | v12a | 加 inotify 自动同步山海放行名单（零轮询零额外耗电） | 端到端验证通过（增删名单 2 秒内自动同步），无需重启手机 |
-| v12b | 非放行 App 调 `setOption(DLCLOSE_MODULE_LIBRARY)` 卸载模块库，Hunter 不再看到本模块映射 | 待设备验证（预期 Hunter 进程中仅剩 Zygisk Next 的 `libzygisk.so`） |
+| v12b | 非放行 App 调 `setOption(DLCLOSE_MODULE_LIBRARY)` 卸载模块库，Hunter 不再看到本模块映射 | **设备验证通过**：用户反馈 Hunter 的两个错误均消失（2026-12-21） |
 
 历史根因分析见 [`通盘检讨报告.md`](通盘检讨报告.md)。
