@@ -1,6 +1,6 @@
 id=shanhai_hosts_bypass
 name=山海 hosts 放行绕过
-version=v1.6-v12b
-versionCode=8
+version=v1.6-v13
+versionCode=9
 author=assistant
-description=按放行名单让指定 App 的 DNS 解析绕过山海 xiezhi 全局 hosts 污染（v12: Zygisk app 内 hook + 独立 ksu DNS daemon，app 主动连 abstract socket，SELinux 按 UID 放行，不影响其它 App）。放行名单自动跟随山海 xiezhi（inotify 监听，零轮询零额外耗电），也可 KernelSU 动作按钮手动同步。名单见 /data/adb/modules/shanhai_hosts_bypass/allow_apps.list
+description=按放行名单让指定 App 的 DNS 解析绕过山海 xiezhi 全局 hosts 污染（v12: Zygisk app 内 hook + 独立 ksu DNS daemon，app 主动连 abstract socket，SELinux 按 UID 放行，不影响其它 App）。v13 新增 preAppSpecialize 清 Bionic getmntent TLS，避免 fork 继承历史挂载记录（Duck bit8）。放行名单自动跟随山海 xiezhi（inotify 监听，零轮询零额外耗电），也可 KernelSU 动作按钮手动同步。名单见 /data/adb/modules/shanhai_hosts_bypass/allow_apps.list
