@@ -163,5 +163,6 @@ ANDROID_NDK=/path/to/ndk ./module/build.sh
 | v12 | 彻底改为 App 内自建 socket + 独立 root daemon + SO_PEERCRED UID 放行 | **重启验收通过**：放行 App 广告域名全部真实 IP，其它 App 不受影响 |
 | v12a | 加 inotify 自动同步山海放行名单（零轮询零额外耗电） | 端到端验证通过（增删名单 2 秒内自动同步），无需重启手机 |
 | v12b | 非放行 App 调 `setOption(DLCLOSE_MODULE_LIBRARY)` 卸载模块库，Hunter 不再看到本模块映射 | **设备验证通过**：用户反馈 Hunter 的两个错误均消失（2026-12-21） |
+| v13 | `preAppSpecialize` 清 Bionic `getmntent` TLS（mntent_buf/mntent_strings），避免 fork 继承历史挂载记录触发 Duck bit8 | **设备验证通过**：用户反馈重启后 Duck bit8 错误消失（2026-12-21） |
 
 历史根因分析见 [`通盘检讨报告.md`](通盘检讨报告.md)。
